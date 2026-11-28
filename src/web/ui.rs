@@ -1,0 +1,107 @@
+//! Page layout and shared fragments. No JavaScript; the app CSP forbids it.
+
+use maud::{DOCTYPE, Markup, html};
+
+use crate::audit::Row;
+use crate::auth::CurrentUser;
+
+pub fn page(title: &str, user: Option<&CurrentUser>, body: Markup) -> Markup {
+    shell(title, user, "", body)
+}
+
+pub fn shell(title: &str, user: Option<&CurrentUser>, main_class: &str, body: Markup) -> Markup {
+    html! {
+        (DOCTYPE)
+        html lang="en" {
+            head {
+                meta charset="utf-8";
+                meta name="viewport" content="width=device-width, initial-scale=1";
+                meta name="referrer" content="same-origin";
+                title { (title) " · PublicServe" }
+                link rel="stylesheet" href="/static/app.css";
+            }
+            body {
+                header.top {
+                    a.brand href="/" { "PublicServe" }
+                    @if let Some(u) = user {
+                        nav {
+                            @if u.is_platform_admin { a href="/admin" { "Platform admin" } }
+                            a href="/account" { (u.email) }
+                            form method="post" action="/logout" {
+                                (csrf(u))
+                                button.link type="submit" { "Sign out" }
+                            }
+                        }
+                    }
+                }
+                main class=(main_class) { (body) }
+            }
+        }
+    }
+}
+
+pub fn message_page(title: &str, msg: &str) -> Markup {
+    shell(
+        title,
+        None,
+        "narrow",
+        html! {
+            div.card {
+                h1 { (title) }
+                p { (msg) }
+                p { a href="/" { "Back to PublicServe" } }
+            }
+        },
+    )
+}
+
+pub fn csrf(u: &CurrentUser) -> Markup {
+    html! { input type="hidden" name="_csrf" value=(u.csrf); }
+}
+
+pub fn fmt_time(unix: i64) -> String {
+    chrono::DateTime::from_timestamp(unix, 0).map(|d| d.format("%Y-%m-%d %H:%M UTC").to_string()).unwrap_or_default()
+}
+
+pub fn fmt_time_ms(ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(ms)
+        .map(|d| d.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+        .unwrap_or_default()
+}
+
+pub fn fmt_bytes(n: i64) -> String {
+    match n {
+        n if n >= 1 << 20 => format!("{:.1} MB", n as f64 / (1 << 20) as f64),
+        n if n >= 1 << 10 => format!("{:.0} KB", n as f64 / (1 << 10) as f64),
+        n => format!("{n} B"),
+    }
+}
+
+/// Audit table with "older" paging. `base` is the page URL without a query.
+pub fn audit_table(rows: &[Row], base: &str) -> Markup {
+    html! {
+        @if rows.is_empty() {
+            p.muted { "No events." }
+        } @else {
+            table {
+                tr { th { "Time" } th { "Actor" } th { "Action" } th { "Outcome" } th { "Target" } th { "Detail" } th { "IP" } }
+                @for r in rows {
+                    tr {
+                        td { (fmt_time_ms(r.ts_ms)) }
+                        td { (r.actor_label.as_deref().or(r.actor_id.as_deref()).unwrap_or(&r.actor_type)) }
+                        td { code { (r.action) } }
+                        td {
+                            @if r.outcome == "ok" { span.badge.ok { "ok" } } @else { span.badge.warn { (r.outcome) } }
+                        }
+                        td { @if let (Some(t), Some(id)) = (&r.target_type, &r.target_id) { (t) " " code { (id) } } }
+                        td { @if r.detail != "{}" { code { (r.detail) } } }
+                        td { (r.ip.as_deref().unwrap_or("")) }
+                    }
+                }
+            }
+            @if let Some(last) = rows.last() {
+                p { a href={ (base) "?before=" (last.seq) } { "Older events" } }
+            }
+        }
+    }
+}

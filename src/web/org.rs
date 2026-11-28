@@ -1,0 +1,419 @@
+//! Organisation pages: spaces, members, audit. PRD section 5.
+
+use axum::Form;
+use axum::Router;
+use axum::extract::{Path, Query, State};
+use axum::http::header;
+use axum::response::{IntoResponse, Redirect, Response};
+use axum::routing::{get, post};
+use maud::{Markup, html};
+use serde::Deserialize;
+use serde_json::json;
+
+use crate::audit::{self, Event};
+use crate::auth::{self, CurrentUser};
+use crate::db::{new_id, now};
+use crate::error::{AppError, AppResult, bad};
+use crate::net::Client;
+use crate::perm::org_ctx;
+use crate::state::AppState;
+use crate::web::{BeforeQuery, CsrfForm, ui, valid_slug};
+
+pub const ORG_ROLES: [&str; 3] = ["admin", "member", "auditor"];
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/o/{org}", get(index))
+        .route("/o/{org}/spaces", post(create_space))
+        .route("/o/{org}/members", get(members).post(add_member))
+        .route("/o/{org}/members/{user_id}/role", post(set_role))
+        .route("/o/{org}/members/{user_id}/remove", post(remove_member))
+        .route("/o/{org}/audit", get(audit_page))
+        .route("/o/{org}/audit.jsonl", get(audit_export))
+}
+
+async fn index(State(state): State<AppState>, user: CurrentUser, Path(slug): Path<String>) -> AppResult<Markup> {
+    let org = org_ctx(&state.db.r, &user.id, &slug).await?;
+    let spaces: Vec<(String, String, Option<String>, i64)> = if org.is_admin() {
+        sqlx::query_as(
+            "SELECT s.slug, s.name, sm.role, (SELECT COUNT(*) FROM reports r WHERE r.space_id = s.id AND r.archived_at IS NULL) \
+             FROM spaces s LEFT JOIN space_members sm ON sm.space_id = s.id AND sm.user_id = ? WHERE s.org_id = ? ORDER BY s.name",
+        )
+    } else {
+        sqlx::query_as(
+            "SELECT s.slug, s.name, sm.role, (SELECT COUNT(*) FROM reports r WHERE r.space_id = s.id AND r.archived_at IS NULL) \
+             FROM spaces s JOIN space_members sm ON sm.space_id = s.id AND sm.user_id = ? WHERE s.org_id = ? ORDER BY s.name",
+        )
+    }
+    .bind(&user.id)
+    .bind(&org.id)
+    .fetch_all(&state.db.r)
+    .await?;
+
+    Ok(ui::page(
+        &org.name,
+        Some(&user),
+        html! {
+            h1 { (org.name) }
+            p.muted {
+                "Your role: " span.badge { (org.role) }
+                @if org.is_admin() { " · " a href={ "/o/" (org.slug) "/members" } { "Members" } " · " a href={ "/o/" (org.slug) "/tokens" } { "Publish tokens" } }
+                @if org.can_audit() { " · " a href={ "/o/" (org.slug) "/audit" } { "Audit log" } }
+            }
+            @if org.role == "auditor" {
+                div.card { p { "Auditors can read the audit log but not report content." } }
+            } @else {
+                h2 { "Spaces" }
+                @if spaces.is_empty() {
+                    p.muted { @if org.is_admin() { "No spaces yet. Create one below." } @else { "You haven't been added to any spaces yet." } }
+                } @else {
+                    table {
+                        tr { th { "Space" } th { "Reports" } th { "Your role" } }
+                        @for (sslug, name, role, count) in &spaces {
+                            tr {
+                                td { a href={ "/o/" (org.slug) "/s/" (sslug) } { (name) } }
+                                td { (count) }
+                                td { span.badge { (role.as_deref().unwrap_or("org admin")) } }
+                            }
+                        }
+                    }
+                }
+                @if org.is_admin() {
+                    div.card {
+                        h2 { "Create a space" }
+                        p.muted { "Spaces are closed. Only people you add, and org admins, can see one." }
+                        form.inline method="post" action={ "/o/" (org.slug) "/spaces" } {
+                            (ui::csrf(&user))
+                            label { "Name" input type="text" name="name" required maxlength="100"; }
+                            label { "Slug" input type="text" name="slug" required pattern="[a-z0-9][a-z0-9-]{1,39}"; }
+                            button type="submit" { "Create" }
+                        }
+                    }
+                }
+            }
+        },
+    ))
+}
+
+#[derive(Deserialize)]
+struct SpaceForm {
+    #[serde(rename = "_csrf")]
+    csrf: String,
+    name: String,
+    slug: String,
+}
+
+async fn create_space(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    client: Client,
+    Path(slug): Path<String>,
+    Form(f): Form<SpaceForm>,
+) -> AppResult<Response> {
+    let org = org_ctx(&state.db.r, &user.id, &slug).await?;
+    org.require_admin()?;
+    user.check_csrf(&f.csrf)?;
+    let name = f.name.trim();
+    if name.is_empty() || name.chars().count() > 100 {
+        return Err(bad("Give the space a name of up to 100 characters."));
+    }
+    let sslug = f.slug.trim().to_lowercase();
+    if !valid_slug(&sslug) {
+        return Err(bad("The slug needs 2 to 40 lowercase letters, digits or hyphens."));
+    }
+    let mut tx = state.db.w.begin().await?;
+    let taken: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM spaces WHERE org_id = ? AND slug = ?)")
+        .bind(&org.id)
+        .bind(&sslug)
+        .fetch_one(&mut *tx)
+        .await?;
+    if taken {
+        return Err(bad(format!("This organisation already has a space called {sslug}.")));
+    }
+    let id = new_id();
+    sqlx::query("INSERT INTO spaces (id, org_id, slug, name, created_at, created_by) VALUES (?,?,?,?,?,?)")
+        .bind(&id)
+        .bind(&org.id)
+        .bind(&sslug)
+        .bind(name)
+        .bind(now())
+        .bind(&user.id)
+        .execute(&mut *tx)
+        .await?;
+    audit::append(
+        &mut tx,
+        &state.keys,
+        &user.actor(&client),
+        Event::ok(&org.id, "space.created").target("space", &id).detail(json!({"slug": sslug, "name": name})),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Redirect::to(&format!("/o/{}/s/{sslug}", org.slug)).into_response())
+}
+
+async fn members(State(state): State<AppState>, user: CurrentUser, Path(slug): Path<String>) -> AppResult<Markup> {
+    let org = org_ctx(&state.db.r, &user.id, &slug).await?;
+    org.require_admin()?;
+    let rows: Vec<(String, String, String, String, Option<i64>)> = sqlx::query_as(
+        "SELECT u.id, u.email, u.status, m.role, u.last_login_at FROM org_members m JOIN users u ON u.id = m.user_id \
+         WHERE m.org_id = ? ORDER BY u.email",
+    )
+    .bind(&org.id)
+    .fetch_all(&state.db.r)
+    .await?;
+    let base = format!("/o/{}/members", org.slug);
+
+    Ok(ui::page(
+        "Members",
+        Some(&user),
+        html! {
+            div.crumbs { a href={ "/o/" (org.slug) } { (org.name) } " / members" }
+            h1 { "Members" }
+            table {
+                tr { th { "Email" } th { "Status" } th { "Last sign-in" } th { "Role" } th { "" } }
+                @for (uid, email, status, role, last) in &rows {
+                    tr {
+                        td { (email) }
+                        td { span.badge { (status) } }
+                        td { (last.map(ui::fmt_time).unwrap_or_else(|| "never".into())) }
+                        td {
+                            form.inline method="post" action={ (base) "/" (uid) "/role" } {
+                                (ui::csrf(&user))
+                                select name="role" {
+                                    @for r in ORG_ROLES { option value=(r) selected[*role == r] { (r) } }
+                                }
+                                button.secondary type="submit" { "Set" }
+                            }
+                        }
+                        td.actions {
+                            form method="post" action={ (base) "/" (uid) "/remove" } {
+                                (ui::csrf(&user))
+                                button.danger type="submit" { "Remove" }
+                            }
+                        }
+                    }
+                }
+            }
+            div.card {
+                h2 { "Add a member" }
+                p.muted { "They'll get an email inviting them to sign in. Members only see the spaces you add them to; auditors see the audit log and no content." }
+                form.inline method="post" action=(base) {
+                    (ui::csrf(&user))
+                    label { "Email" input type="email" name="email" required; }
+                    label { "Role" select name="role" { @for r in ORG_ROLES { option value=(r) selected[r == "member"] { (r) } } } }
+                    button type="submit" { "Add" }
+                }
+            }
+        },
+    ))
+}
+
+#[derive(Deserialize)]
+struct AddMember {
+    #[serde(rename = "_csrf")]
+    csrf: String,
+    email: String,
+    role: String,
+}
+
+async fn add_member(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    client: Client,
+    Path(slug): Path<String>,
+    Form(f): Form<AddMember>,
+) -> AppResult<Response> {
+    let org = org_ctx(&state.db.r, &user.id, &slug).await?;
+    org.require_admin()?;
+    user.check_csrf(&f.csrf)?;
+    if !ORG_ROLES.contains(&f.role.as_str()) {
+        return Err(bad("Unknown role."));
+    }
+    let email = auth::normalise_email(&f.email).ok_or_else(|| bad("That email doesn't look right."))?;
+    let mut tx = state.db.w.begin().await?;
+    let (u, created) = auth::ensure_user(&mut tx, &email).await?;
+    if u.status == "disabled" {
+        return Err(bad(format!("{email} is disabled.")));
+    }
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM org_members WHERE org_id = ? AND user_id = ?)")
+        .bind(&org.id)
+        .bind(&u.id)
+        .fetch_one(&mut *tx)
+        .await?;
+    if exists {
+        return Err(bad(format!("{email} is already a member. Change their role in the table instead.")));
+    }
+    sqlx::query("INSERT INTO org_members (org_id, user_id, role, added_at, added_by) VALUES (?,?,?,?,?)")
+        .bind(&org.id)
+        .bind(&u.id)
+        .bind(&f.role)
+        .bind(now())
+        .bind(&user.id)
+        .execute(&mut *tx)
+        .await?;
+    audit::append(
+        &mut tx,
+        &state.keys,
+        &user.actor(&client),
+        Event::ok(&org.id, "member.added")
+            .target("user", &u.id)
+            .detail(json!({"email": email, "role": f.role, "new_user": created})),
+    )
+    .await?;
+    tx.commit().await?;
+    state.mailer.send_in_background(auth::invite_mail(&state, &email, &org.name));
+    Ok(Redirect::to(&format!("/o/{}/members", org.slug)).into_response())
+}
+
+#[derive(Deserialize)]
+struct RoleForm {
+    #[serde(rename = "_csrf")]
+    csrf: String,
+    role: String,
+}
+
+async fn admin_count(conn: &mut sqlx::SqliteConnection, org_id: &str) -> sqlx::Result<i64> {
+    sqlx::query_scalar("SELECT COUNT(*) FROM org_members WHERE org_id = ? AND role = 'admin'")
+        .bind(org_id)
+        .fetch_one(conn)
+        .await
+}
+
+async fn set_role(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    client: Client,
+    Path((slug, user_id)): Path<(String, String)>,
+    Form(f): Form<RoleForm>,
+) -> AppResult<Response> {
+    let org = org_ctx(&state.db.r, &user.id, &slug).await?;
+    org.require_admin()?;
+    user.check_csrf(&f.csrf)?;
+    if !ORG_ROLES.contains(&f.role.as_str()) {
+        return Err(bad("Unknown role."));
+    }
+    let mut tx = state.db.w.begin().await?;
+    let current: Option<String> = sqlx::query_scalar("SELECT role FROM org_members WHERE org_id = ? AND user_id = ?")
+        .bind(&org.id)
+        .bind(&user_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    let current = current.ok_or(AppError::NotFound)?;
+    if current == "admin" && f.role != "admin" && admin_count(&mut tx, &org.id).await? <= 1 {
+        return Err(bad("That's the last admin. Make someone else an admin first."));
+    }
+    sqlx::query("UPDATE org_members SET role = ? WHERE org_id = ? AND user_id = ?")
+        .bind(&f.role)
+        .bind(&org.id)
+        .bind(&user_id)
+        .execute(&mut *tx)
+        .await?;
+    audit::append(
+        &mut tx,
+        &state.keys,
+        &user.actor(&client),
+        Event::ok(&org.id, "member.role_changed")
+            .target("user", &user_id)
+            .detail(json!({"from": current, "to": f.role})),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Redirect::to(&format!("/o/{}/members", org.slug)).into_response())
+}
+
+async fn remove_member(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    client: Client,
+    Path((slug, user_id)): Path<(String, String)>,
+    Form(f): Form<CsrfForm>,
+) -> AppResult<Response> {
+    let org = org_ctx(&state.db.r, &user.id, &slug).await?;
+    org.require_admin()?;
+    user.check_csrf(&f.csrf)?;
+    let mut tx = state.db.w.begin().await?;
+    let current: Option<String> = sqlx::query_scalar("SELECT role FROM org_members WHERE org_id = ? AND user_id = ?")
+        .bind(&org.id)
+        .bind(&user_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    let current = current.ok_or(AppError::NotFound)?;
+    if current == "admin" && admin_count(&mut tx, &org.id).await? <= 1 {
+        return Err(bad("That's the last admin. Make someone else an admin first."));
+    }
+    sqlx::query("DELETE FROM space_members WHERE user_id = ? AND space_id IN (SELECT id FROM spaces WHERE org_id = ?)")
+        .bind(&user_id)
+        .bind(&org.id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM org_members WHERE org_id = ? AND user_id = ?")
+        .bind(&org.id)
+        .bind(&user_id)
+        .execute(&mut *tx)
+        .await?;
+    audit::append(
+        &mut tx,
+        &state.keys,
+        &user.actor(&client),
+        Event::ok(&org.id, "member.removed").target("user", &user_id).detail(json!({"role": current})),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Redirect::to(&format!("/o/{}/members", org.slug)).into_response())
+}
+
+async fn audit_page(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    client: Client,
+    Path(slug): Path<String>,
+    Query(q): Query<BeforeQuery>,
+) -> AppResult<Markup> {
+    let org = org_ctx(&state.db.r, &user.id, &slug).await?;
+    if !org.can_audit() {
+        return Err(AppError::NotFound);
+    }
+    let rows = audit::page(&state.db.r, &org.id, q.before, 100).await?;
+    let mut tx = state.db.w.begin().await?;
+    audit::append(&mut tx, &state.keys, &user.actor(&client), Event::ok(&org.id, "audit.read")).await?;
+    tx.commit().await?;
+    let base = format!("/o/{}/audit", org.slug);
+    Ok(ui::page(
+        "Audit log",
+        Some(&user),
+        html! {
+            div.crumbs { a href={ "/o/" (org.slug) } { (org.name) } " / audit" }
+            h1 { "Audit log" }
+            p.muted {
+                "Every event is chained to the one before it with an HMAC. "
+                a href={ "/o/" (org.slug) "/audit.jsonl" } { "Export as JSON Lines" }
+                " to keep a copy or verify it offline with " code { "publicserve audit-verify --file" } "."
+            }
+            (ui::audit_table(&rows, &base))
+        },
+    ))
+}
+
+async fn audit_export(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    client: Client,
+    Path(slug): Path<String>,
+) -> AppResult<Response> {
+    let org = org_ctx(&state.db.r, &user.id, &slug).await?;
+    if !org.can_audit() {
+        return Err(AppError::NotFound);
+    }
+    let mut tx = state.db.w.begin().await?;
+    audit::append(&mut tx, &state.keys, &user.actor(&client), Event::ok(&org.id, "audit.exported")).await?;
+    tx.commit().await?;
+    let rows = audit::all(&state.db.r, &org.id).await?;
+    let mut body = String::new();
+    for r in &rows {
+        body.push_str(&serde_json::to_string(r)?);
+        body.push('\n');
+    }
+    let filename = format!("attachment; filename=\"publicserve-audit-{}.jsonl\"", org.slug);
+    Ok(([(header::CONTENT_TYPE, "application/x-ndjson".to_string()), (header::CONTENT_DISPOSITION, filename)], body)
+        .into_response())
+}

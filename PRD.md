@@ -1,0 +1,375 @@
+# PublicServe, product requirements
+
+Self-hosted portal for HTML reports. One Rust binary in one container image, published to GHCR from GitHub Actions.
+
+| | |
+|---|---|
+| Status | Draft, governs scope |
+| Date | 2026-11-28 |
+| Owner | Thomas Teoh |
+| Supersedes | PublicServe v1 (Next.js/Azure), PublicServe 2 plan (Cloudflare), Governed Reports PRD rev 8. All archived in `~/archive/publicserve-2026-11/` |
+
+Scope changes happen in this file first.
+
+---
+
+## 1. What it is
+
+Analysts render HTML reports with Quarto, pandoc, R Markdown or notebooks. Those reports get emailed, dropped in SharePoint or pushed to a public bucket. None of that tells you who opened a report, or stops someone opening one they shouldn't.
+
+PublicServe stores those reports, controls who reads them and records every read. An operator runs it as one container with one volume. Inside, a platform admin creates organisations and hands each one to an org admin, who runs their own members, spaces and publishing tokens.
+
+## 2. What we kept from the earlier attempts
+
+| Idea | From | Kept as |
+|---|---|---|
+| Org-scoped permissions, OR'd across memberships | v1, v2 plan | Org role plus space role, union of both (section 5) |
+| Passwordless email sign-in, database sessions | v1, v2 plan | Magic links, server-side sessions (section 6) |
+| Audit categories, fire-and-log on every access | v1 | Hash-chained audit log written in the same transaction as the action (section 9) |
+| Hashed API keys with a visible prefix, timing-safe compare | v1 | Space-bound publish tokens with mandatory expiry (section 7.3) |
+| Pluggable storage backends | v1 | Content store trait. Local disk now, S3/Azure later (section 8) |
+| Crawl customer storage for HTML | v1, v2 plan | Pull sources that import into PublicServe's own store, phase 5 (section 7.4) |
+| Opaque-origin sandbox for untrusted HTML | Governed Reports | Same model, plus capability URLs so multi-file reports work (section 8.3) |
+| Immutable versions, commit by status flip | Governed Reports | Same, with SQLite transactions doing the hard part |
+| 404 for both "missing" and "not allowed" | Governed Reports | Same |
+| Zip validation limits that admins can't loosen | Governed Reports | Same, compiled in |
+| First user is platform admin | v1 | Pinned to `PUBLICSERVE_BOOTSTRAP_ADMIN_EMAIL`, so there's no race to sign up first |
+
+What we dropped and why:
+
+- **Serving by redirect to customer storage** (v1, v2 plan). Signed URLs are per object, so a report's relative CSS and images fail. The URL also works for anyone who holds it for its lifetime, and reads never touch our audit log after the redirect. PublicServe now serves every byte itself.
+- **Azure Tables and Cloudflare D1.** Tables forced hand-maintained indexes with no transactions, which Governed Reports called its riskiest code. D1 tied us to Workers limits. SQLite in the container gives real transactions and joins with nothing to operate.
+- **Billing, tiers, Marketplace packaging.** Out of scope.
+- **SFTP proxying on the app origin.** It was an XSS hole. Gone with the redirect model.
+
+## 3. Goals and non-goals
+
+### Goals
+
+1. `docker run` with one volume and five environment variables gives a working instance behind any TLS reverse proxy.
+2. Serve self-contained HTML reports with their JavaScript working. Multi-file reports (sibling `_files/` directories, Quarto websites) also work.
+3. Report content can't read the reader's session or call the API as them.
+4. The operator of the storage underneath (a disk, a bucket) can't read report content. Content is encrypted per organisation.
+5. The platform admin runs the tenancy but can't read any organisation's reports.
+6. Every sign-in, read, publish and permission change lands in a tamper-evident log that the org can export and verify offline.
+7. CI publishes a report with one `curl`.
+
+### Non-goals
+
+- Payments, plans or usage limits per customer.
+- Rendering. PublicServe hosts output. It doesn't run Quarto, R or Python.
+- Reports that need a live back end (Shiny and similar).
+- SSO, SAML, SCIM. Email is the identity. OIDC may come later; nothing here should block it.
+- Multi-instance or HA. One container, one SQLite file. Section 12 says how to back it up.
+- Full-text search inside report content. It leaks content through snippets unless the index is permission-aware, and that's a project of its own.
+
+## 4. Deployment
+
+```
+reverse proxy (TLS) ──▶ container :8080 ──▶ /data
+                                             ├── publicserve.db   SQLite, WAL
+                                             ├── content/         encrypted report files
+                                             └── tmp/             upload staging
+```
+
+- **Image.** `ghcr.io/<owner>/publicserve`, multi-arch (amd64, arm64), distroless, runs as non-root UID 65532. The root filesystem can be read-only; only `/data` is written.
+- **Tags.** `edge` from `main`, `X.Y.Z`, `X.Y` and `latest` from `vX.Y.Z` git tags, plus `sha-<short>`.
+- **Supply chain.** CI runs `cargo fmt`, `clippy -D warnings`, tests and `cargo deny`. The release workflow builds with SBOM and provenance attestations and fails on HIGH or CRITICAL findings from a Trivy scan.
+- **Health.** `GET /healthz` checks the database. The image's `HEALTHCHECK` runs `publicserve healthcheck`, because distroless has no curl.
+- **TLS** belongs to the reverse proxy (Caddy, Traefik, nginx). The app refuses to start if `PUBLICSERVE_BASE_URL` isn't `https://`, unless `PUBLICSERVE_DEV=1`. `__Host-` cookies need HTTPS.
+
+### Configuration
+
+Every secret can come from `NAME` or from a file at `NAME_FILE`, for Docker and Kubernetes secrets.
+
+| Variable | Required | Purpose |
+|---|---|---|
+| `PUBLICSERVE_BASE_URL` | yes | Public URL, used in emails, CSRF origin checks and CSP |
+| `PUBLICSERVE_MASTER_KEY` | yes | 32 random bytes, base64. Root of every key in section 10. `publicserve gen-key` prints one |
+| `PUBLICSERVE_BOOTSTRAP_ADMIN_EMAIL` | first start | The only address that can sign in while no platform admin exists |
+| `PUBLICSERVE_SMTP_URL` | yes, unless dev | `smtps://user:pass@host:465` or `smtp://...:587` (STARTTLS) |
+| `PUBLICSERVE_MAIL_FROM` | yes, unless dev | From address |
+| `PUBLICSERVE_DATA_DIR` | no | Default `/data` |
+| `PUBLICSERVE_LISTEN` | no | Default `0.0.0.0:8080` |
+| `PUBLICSERVE_TRUSTED_PROXIES` | no | CIDRs whose `X-Forwarded-For` is believed. Default none, so audit records the socket peer |
+| `PUBLICSERVE_AUDIT_IP` | no | `full` (default), `truncated` (/24 and /48) or `none` |
+| `PUBLICSERVE_CONTENT_ALLOWED_HOSTS` | no | Extra origins report content may load from, such as `https://cdn.plot.ly`. Default none |
+| `PUBLICSERVE_MASTER_KEY_PREVIOUS` | no | Old master key during rotation |
+| `PUBLICSERVE_DEV` | no | Allows `http://`, prints magic links to the log instead of mailing them |
+
+## 5. Tenancy and roles
+
+```
+Platform
+└── Organisation          ← tenant. Own members, encryption key, audit chain
+    └── Space             ← isolation boundary inside an org. Closed by default
+        └── Report
+            └── Version   ← immutable set of files. One is "current"
+```
+
+### Platform admin
+
+The bootstrap admin, plus anyone they promote. A platform admin can:
+
+- create, rename and suspend organisations
+- invite and remove org admins
+- promote and demote other platform admins (never the last one)
+- read the platform audit chain, which records all of the above
+
+A platform admin **can't** see spaces, report titles, members below admin, or content in any organisation. The admin pages show counts only. If the platform admin also needs to read an org's reports, an org admin has to add them as a member, and that addition goes in the org's own audit log. The point is that the people who run the box and the people who own the data are different people, and the org can see when that line gets crossed.
+
+Suspending an org stops its members signing in to it and stops its tokens publishing. Nothing gets deleted.
+
+### Organisation roles
+
+| Capability | Admin | Member | Auditor |
+|---|---|---|---|
+| See spaces they belong to | all spaces | ✓ | |
+| Create spaces | ✓ | | |
+| Manage org members and roles | ✓ | | |
+| Manage any space's members | ✓ | | |
+| Issue and revoke publish tokens | ✓ | | |
+| Read and export the org audit log | ✓ | | ✓ |
+| Read report content | all spaces | per space role | |
+
+Auditors can't read content. Keeping the audit function apart from the reading function is deliberate.
+
+### Space roles
+
+| Capability | Manager | Publisher | Reader |
+|---|---|---|---|
+| Read reports | ✓ | ✓ | ✓ |
+| Publish versions, create reports | ✓ | ✓ | |
+| Promote a version to current | ✓ | ✓ | |
+| Archive a report | ✓ | | |
+| Manage space members | ✓ | | |
+
+Effective permission is the union of org role and space role. Anyone without a path to a space gets 404 for it and for everything inside it. The audit log records the real reason.
+
+The org must always keep at least one admin. Removing or demoting the last one is refused.
+
+## 6. Identity and sessions
+
+### Magic links
+
+1. The user enters an email at `/login`. The response is always the same "check your email" page, whether or not the address has an account. Unknown addresses get no email. That's what stops address enumeration.
+2. For a known, non-disabled user, PublicServe creates a 32-byte random token, stores its SHA-256 hash, and emails `/auth/verify?t=<token>`. The token expires in 15 minutes and works once.
+3. Opening the link shows a page with a **Sign in** button that POSTs the token. Mail security scanners prefetch GET links, and a GET that consumed the token would sign the scanner in and burn the link. Requiring the POST fixes both.
+4. A successful POST marks the token used, creates a session, flips an `invited` user to `active`, and records `auth.login`.
+
+Requests are rate-limited per email (5 per 15 minutes) and per IP (20 per 15 minutes). Requesting a new link invalidates older unused ones for that address.
+
+Browser binding: `/login` sets a short-lived `__Host-ps_login` cookie holding a random nonce, and the stored token carries its hash. If the verify POST arrives from a browser without the matching cookie, the confirmation page says the link was opened on a different device and asks the user to confirm again. This catches a forwarded link without breaking "requested on the laptop, opened on the phone". Phase 1 records the mismatch in the audit detail; a strict mode can come later if anyone asks.
+
+### Bootstrap
+
+While the database has no active platform admin, only `PUBLICSERVE_BOOTSTRAP_ADMIN_EMAIL` can request a link. Its first successful sign-in creates that user as platform admin and closes the bootstrap path. If the variable is unset and no admin exists, the login page says so and nobody can sign in. There's no window where a stranger can register first.
+
+### Invitations
+
+Inviting someone creates the user in `invited` state with their membership already in place, and sends a notification email with a link to `/login`. Signing in is accepting. There's no separate invitation token to steal or expire.
+
+### Sessions
+
+- Cookie `__Host-ps_session`: `HttpOnly`, `Secure`, `SameSite=Lax`, `Path=/`, no `Domain`.
+- The cookie holds a random 32-byte token. The database holds its SHA-256, so a database leak doesn't hand out live sessions.
+- Idle timeout 8 hours, absolute 30 days.
+- Users can see and revoke their own sessions. Disabling a user or removing their last membership revokes nothing by itself, but every request re-checks permissions, so access ends on the next request.
+- CSRF: every state-changing form carries a per-session token, and every POST must have an `Origin` (or `Referer`) matching `PUBLICSERVE_BASE_URL`.
+
+## 7. Publishing
+
+### 7.1 Reports and versions
+
+A report has a slug unique within its space, a title, and a pointer to its current version. A version is an immutable set of files plus an entry point.
+
+Upload flow, same for browser and API:
+
+1. Stream the body to `/data/tmp`.
+2. If it's a zip, validate: no absolute paths, no `..`, no symlinks, at most 2,000 files, path depth at most 20, total uncompressed at most 250 MB, compression ratio at most 100:1 tracked while extracting. Any failure rejects the whole upload and names the reason.
+3. Resolve the entry point: explicit `entrypoint` field, else a single `.html` at the root, else `index.html` at the root, else fail and list the candidates.
+4. Encrypt and write each file to the content store under `v/<versionId>/<n>`. The database row for the version stays in `staging`.
+5. In one transaction: insert file rows, flip the version to `committed`, optionally move the report's current pointer, write the audit event.
+
+A crash before step 5 leaves orphaned blobs and a `staging` row. A sweep at start-up deletes both.
+
+The 250 MB and 2,000-file limits are constants in the code, not settings. A settings screen that can switch off zip-bomb protection is itself an attack surface.
+
+Warnings, not failures: report JavaScript that mentions `localStorage`, `sessionStorage` or `document.cookie` gets flagged, because those throw in an opaque origin (section 8.3) and the author deserves to know why their page half-loads.
+
+### 7.2 Browser upload
+
+Publishers drop an HTML file or a zip on the space page (new report) or the report page (new version), with a checkbox for "make this current".
+
+### 7.3 Publish API
+
+```
+POST /api/v1/reports/{slug}/versions
+Authorization: Bearer ps_<prefix>_<secret>
+Content-Type: text/html | application/zip
+X-PublicServe-Title: Q3 board pack        (creates the report if the slug is new)
+X-PublicServe-Entrypoint: index.html      (optional)
+X-PublicServe-Promote: true               (optional)
+```
+
+Returns `201` with the version id, entry point, file count and warnings.
+
+Tokens:
+
+- Belong to one org and one space. The space comes from the token, so the URL only names the report.
+- Format `ps_<8-char prefix>_<32-char secret>`. The secret is stored as HMAC-SHA256 under a key derived from the master key, so a database dump alone can't be brute-forced offline.
+- Expiry is mandatory, at most 365 days.
+- Publish only. A token can never read content. A stolen CI token can push a report; it can't read the estate.
+- Shown once. Listed with prefix, creator, expiry and last use. Revocation takes effect on the next request.
+
+### 7.4 Pull sources (phase 5)
+
+The crawl idea from v1, done so it doesn't punch holes in the security model. An org admin registers an S3 or Azure Blob prefix with read-only credentials, encrypted at rest under a key derived from the org's key. A sync, manual or scheduled, lists the prefix, maps folders or files to reports by a manifest or a naming rule, and imports changed items through the same pipeline as 7.1. PublicServe still serves from its own store. The customer's bucket is an input, never the serving path.
+
+## 8. Serving
+
+### 8.1 Viewer
+
+`/o/{org}/s/{space}/r/{report}` renders the app chrome (title, version picker, publisher, date) and an iframe:
+
+```html
+<iframe sandbox="allow-scripts allow-forms allow-popups allow-downloads"
+        allow="fullscreen" src="/c/{cap}/{versionId}/{entrypoint}">
+```
+
+### 8.2 Capability URLs
+
+Subresource requests from a sandboxed document come from an opaque origin. Browsers treat them as cross-site, so `SameSite` cookies don't go with them, and a multi-file report's stylesheet requests would arrive unauthenticated. Governed Reports gave up on multi-file reports in single-host mode for this reason.
+
+PublicServe puts the authority in the path instead:
+
+```
+/c/{userId}.{expiry}.{mac}/{versionId}/{path}
+mac = HMAC-SHA256(cap_key, "cap|v1|" userId "|" versionId "|" expiry), truncated to 128 bits
+```
+
+Relative links inside the report resolve under the same prefix, so every subresource carries the capability. On each request the server checks the MAC and expiry, then re-checks that the user is still active and can still read the version's space. Revocation still takes effect immediately. The capability lasts 2 hours and the viewer page issues a fresh one each time it loads.
+
+What a leaked capability gives: read access to that one version, for at most 2 hours, until the named user loses access. Report script can read its own URL, which is why the content CSP below blocks outbound network by default. `Referrer-Policy: no-referrer` keeps the path out of `Referer` headers when a reader clicks an external link.
+
+### 8.3 Content response headers
+
+```
+Content-Security-Policy: sandbox allow-scripts allow-forms allow-popups allow-downloads;
+  default-src 'self' <base-origin> data: blob: 'unsafe-inline' 'unsafe-eval' <allowed-hosts>;
+  connect-src 'self' <base-origin> <allowed-hosts>;
+  form-action 'none'; base-uri 'self'; frame-ancestors <base-origin>
+X-Content-Type-Options: nosniff
+Referrer-Policy: no-referrer
+Cross-Origin-Resource-Policy: same-origin
+Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=()
+Cache-Control: private, max-age=7200
+```
+
+- `sandbox` without `allow-same-origin` puts the document in an opaque origin. Its script runs, so Plotly and htmlwidgets work, but it can't read cookies or storage and can't make credentialed calls to the app. The header applies even when someone opens a capability URL directly, outside the iframe.
+- `allow-same-origin` isn't configurable and won't be. That one token is the security property.
+- By default report content can't load from or send to any third-party host. That stops exfiltration, and it stops a CDN learning who reads what. Orgs whose reports load libraries from a CDN list those hosts in `PUBLICSERVE_CONTENT_ALLOWED_HOSTS`. Self-contained output (`embed-resources: true`) needs nothing.
+- Content-Type comes from an extension allowlist (html, css, js, mjs, json, csv, svg, png, jpg, gif, webp, woff, woff2, ttf, wasm, map, txt, pdf, mp4, webm). Anything else is `application/octet-stream` with `Content-Disposition: attachment`.
+
+Reads of HTML documents write `content.view` audit events. Subresources don't, so a self-contained report produces one row per open.
+
+### 8.4 Separate content origin (phase 3)
+
+An optional `PUBLICSERVE_CONTENT_URL` on a different registrable domain serves `/c/...`. Capabilities already work across origins, so this needs no new auth. It's defence in depth: a browser bug in sandbox handling would then land on a domain with no app cookies at all.
+
+## 9. Audit
+
+### 9.1 Events
+
+Each event records: sequence number, ULID, org (or platform), time, actor type (`user`, `token`, `system`), actor id and label, IP per `PUBLICSERVE_AUDIT_IP`, user agent, action, outcome (`ok`, `denied`, `error`), target type and id, and a JSON detail object.
+
+Actions are a contract. The list lives in `docs/audit-events.md`. Phase 1 covers `auth.*`, `platform.*`, `org.*`, `member.*`. Phase 2 adds `space.*`, `report.*`, `version.*`, `token.*`, `content.view`.
+
+The audit row goes in the same SQLite transaction as the change it describes. If the write fails, the change rolls back. v1's fire-and-forget logging could lose events silently; this can't.
+
+### 9.2 Tamper evidence
+
+Each organisation has its own chain, and the platform has one. Every event stores:
+
+```
+mac = HMAC-SHA256(audit_key, prev_mac || canonical_json(event))
+```
+
+`prev_mac` is the previous event's MAC in the same chain. SQLite serialises writers, so there's no chain-head contention to engineer around.
+
+SQLite triggers abort any `UPDATE` or `DELETE` on the audit table. Retention (phase 6) will drop whole days through a dedicated path that writes a signed checkpoint first, so verification restarts cleanly from it.
+
+`publicserve audit verify` walks every chain and reports the first break. The org audit page exports JSON Lines with MACs included; `publicserve audit verify --file export.jsonl --key-file ...` checks an export offline.
+
+What it proves: nobody edited or removed events without the audit key. What it doesn't: someone holding both the database and the master key can rewrite history and re-chain it. Phase 6 adds a daily digest emailed to org admins, so a rewrite has to beat a copy the attacker doesn't control.
+
+### 9.3 Access to the log
+
+Org admins and auditors read and export their org's chain. Platform admins read the platform chain. Reading and exporting the log are audit events themselves.
+
+## 10. Keys and encryption
+
+One master key, everything else derived with HKDF-SHA256:
+
+| Derived key | `info` label | Use |
+|---|---|---|
+| Content KEK | `publicserve/kek/v1` | Wraps each org's data key |
+| Token pepper | `publicserve/token/v1` | HMAC for API token secrets |
+| Capability key | `publicserve/cap/v1` | Content capability MACs |
+| Audit key | `publicserve/audit/v1` | Audit chain MACs |
+
+Session and login tokens are 32 random bytes stored as SHA-256. They need no key, because a 256-bit random value can't be brute-forced from its hash.
+
+Content encryption:
+
+- Each org gets a random 256-bit data key at creation, stored wrapped under the KEK (AES-256-GCM, with the org id as associated data).
+- Each file is encrypted in 64 KiB chunks with AES-256-GCM. The nonce is a random 7-byte prefix plus a 4-byte chunk counter plus a last-chunk flag. The associated data binds each file to its storage key, so swapping two files on disk fails decryption.
+- Deleting an org deletes its wrapped key. The content becomes unreadable at once, whatever happens to backups.
+
+Rotation: set the new key in `PUBLICSERVE_MASTER_KEY` and the old one in `PUBLICSERVE_MASTER_KEY_PREVIOUS`, then run `publicserve rotate-keys`. It rewraps org data keys and rewrites token MACs. Audit events record the key version they were signed with, so old chains still verify. Phase 6.
+
+## 11. Privacy
+
+- **Personal data held:** email, optional display name, session and audit metadata (IP per setting, user agent). Nothing else.
+- **No third-party calls** except the SMTP server you configure. No telemetry, no update checks, no fonts or scripts from CDNs in the app UI.
+- **Readers aren't exposed to third parties.** The content CSP blocks third-party loads by default (section 8.3).
+- **Separation of duties.** The operator can't read content on disk (encryption), the platform admin can't read it through the app (section 5), and auditors can't read content at all.
+- **Erasure.** Deleting a user removes their email and name and replaces their id in audit events with a stable pseudonym. Deleting an org crypto-shreds its content. Phase 6.
+- **Data subject export.** A user can download everything held about them as JSON. Phase 6.
+
+## 12. Operations
+
+- **Backup.** `publicserve backup /data/backup.db` writes a consistent SQLite snapshot with `VACUUM INTO`. Copy that and `content/` together. Content is encrypted, so the backup is only as sensitive as wherever you keep the master key. Back the master key up separately. Litestream works against the database if you want continuous replication.
+- **Logs.** JSON lines on stdout via `tracing`. Every request gets a request id, shown on error pages.
+- **Limits.** Request body 260 MB on upload routes, 64 KiB elsewhere.
+
+## 13. Stack
+
+| Concern | Choice | Why |
+|---|---|---|
+| Language | Rust, edition 2024 | One static binary, memory safety at the parsing boundary (zip, HTTP) |
+| HTTP | axum 0.8, tokio, tower-http | Standard, small |
+| Database | SQLite through sqlx, embedded migrations | Transactions, no server, one file to back up |
+| HTML | maud | Compile-time templates with escaping by default. No template injection |
+| Email | lettre over rustls | No OpenSSL in the image |
+| Crypto | RustCrypto: aes-gcm, hkdf, hmac, sha2 | Audited, pure Rust |
+| Zip | zip | Streaming extraction with our own limits |
+| UI | Server-rendered pages, one CSS file, no JavaScript framework | App CSP is `script-src 'self'`; the UI works without JS |
+
+## 14. Delivery plan
+
+| Phase | Scope | Done when |
+|---|---|---|
+| 0 | Repo, config, SQLite and migrations, `/healthz`, Dockerfile, CI, GHCR release | Image builds in Actions and answers `/healthz` |
+| 1 | Magic links, sessions, CSRF, bootstrap platform admin, orgs, org admins, org members and roles, audit chain and verify | Platform admin creates an org, invites an admin, the admin invites a member. All of it in the audit log and verifiable |
+| 2 | Spaces and members, reports and versions, browser upload, publish API and tokens, encrypted content store, viewer with capability URLs and sandbox CSP | A Quarto report published from CI renders in the viewer, with its JS working and no access to the session |
+| 3 | Separate content origin, S3 and Azure Blob content stores, range requests | |
+| 4 | Sharing: invited external readers per report, expiring share links | |
+| 5 | Pull sources from S3 and Azure prefixes, scheduled syncs | |
+| 6 | Retention with checkpoints, daily audit digest, key rotation, user erasure and export, org deletion | |
+
+## 15. Open decisions
+
+- **D1. OIDC.** Email covers the brief. Entra or Google sign-in is the obvious next ask from a corporate customer. The session layer doesn't assume email, so adding it later is additive.
+- **D2. Strict browser binding.** Phase 1 records mismatches. Make strict mode an org setting if a customer asks.
+- **D3. TOTP second factor.** Not in scope. Email account takeover equals PublicServe takeover, which is the honest cost of magic links and goes in the security docs.

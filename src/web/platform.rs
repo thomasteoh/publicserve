@@ -1,0 +1,542 @@
+//! Platform admin: organisations, their admins, other platform admins, platform audit.
+//! Platform admins see counts, never spaces, reports or ordinary members. PRD section 5.
+
+use axum::Form;
+use axum::Router;
+use axum::extract::{Path, Query, State};
+use axum::response::{IntoResponse, Redirect, Response};
+use axum::routing::{get, post};
+use maud::{Markup, html};
+use serde::Deserialize;
+use serde_json::json;
+use sqlx::SqliteConnection;
+
+use crate::audit::{self, Actor, Event, PLATFORM};
+use crate::auth::{self, CurrentUser};
+use crate::crypto::KEY_VERSION;
+use crate::db::{new_id, now};
+use crate::error::{AppError, AppResult, bad};
+use crate::net::Client;
+use crate::state::AppState;
+use crate::web::{BeforeQuery, ui, valid_slug};
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/admin", get(index))
+        .route("/admin/orgs", post(create_org))
+        .route("/admin/orgs/{id}", get(org_detail))
+        .route("/admin/orgs/{id}/rename", post(rename_org))
+        .route("/admin/orgs/{id}/status", post(set_status))
+        .route("/admin/orgs/{id}/admins", post(add_admin))
+        .route("/admin/orgs/{id}/admins/{user_id}/remove", post(remove_admin))
+        .route("/admin/platform-admins", post(add_platform_admin))
+        .route("/admin/platform-admins/{user_id}/remove", post(remove_platform_admin))
+        .route("/admin/audit", get(audit_page))
+}
+
+async fn index(State(state): State<AppState>, user: CurrentUser) -> AppResult<Markup> {
+    user.require_platform_admin()?;
+    let orgs: Vec<(String, String, String, String, i64, i64)> = sqlx::query_as(
+        "SELECT o.id, o.slug, o.name, o.status, \
+           (SELECT COUNT(*) FROM org_members m WHERE m.org_id = o.id), \
+           (SELECT COUNT(*) FROM org_members m WHERE m.org_id = o.id AND m.role = 'admin') \
+         FROM orgs o ORDER BY o.name",
+    )
+    .fetch_all(&state.db.r)
+    .await?;
+    let admins: Vec<(String, String, String)> =
+        sqlx::query_as("SELECT id, email, status FROM users WHERE is_platform_admin = 1 ORDER BY email")
+            .fetch_all(&state.db.r)
+            .await?;
+
+    Ok(ui::page(
+        "Platform admin",
+        Some(&user),
+        html! {
+            h1 { "Platform admin" }
+            p.muted { "You manage organisations and their admins here. You can't see their spaces or reports unless an org admin adds you." }
+            h2 { "Organisations" }
+            @if orgs.is_empty() { p.muted { "None yet." } } @else {
+                table {
+                    tr { th { "Name" } th { "Slug" } th { "Members" } th { "Admins" } th { "Status" } }
+                    @for (id, slug, name, status, members, admin_count) in &orgs {
+                        tr {
+                            td { a href={ "/admin/orgs/" (id) } { (name) } }
+                            td { code { (slug) } }
+                            td { (members) }
+                            td { (admin_count) }
+                            td { @if status == "active" { span.badge.ok { "active" } } @else { span.badge.warn { (status) } } }
+                        }
+                    }
+                }
+            }
+            div.card {
+                h2 { "Create an organisation" }
+                form.inline method="post" action="/admin/orgs" {
+                    (ui::csrf(&user))
+                    label { "Name" input type="text" name="name" required maxlength="100"; }
+                    label { "Slug" input type="text" name="slug" required pattern="[a-z0-9][a-z0-9-]{1,39}" placeholder="acme"; }
+                    label { "First admin's email" input type="email" name="admin_email" required; }
+                    button type="submit" { "Create and invite" }
+                }
+            }
+            h2 { "Platform admins" }
+            table {
+                tr { th { "Email" } th { "Status" } th { "" } }
+                @for (id, email, status) in &admins {
+                    tr {
+                        td { (email) }
+                        td { span.badge { (status) } }
+                        td.actions {
+                            @if *id != user.id {
+                                form method="post" action={ "/admin/platform-admins/" (id) "/remove" } {
+                                    (ui::csrf(&user))
+                                    button.danger type="submit" { "Remove" }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            div.card {
+                form.inline method="post" action="/admin/platform-admins" {
+                    (ui::csrf(&user))
+                    label { "Add platform admin" input type="email" name="email" required; }
+                    button type="submit" { "Add" }
+                }
+            }
+            p { a href="/admin/audit" { "Platform audit log" } }
+        },
+    ))
+}
+
+#[derive(Deserialize)]
+struct CreateOrg {
+    #[serde(rename = "_csrf")]
+    csrf: String,
+    name: String,
+    slug: String,
+    admin_email: String,
+}
+
+async fn create_org(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    client: Client,
+    Form(f): Form<CreateOrg>,
+) -> AppResult<Response> {
+    user.require_platform_admin()?;
+    user.check_csrf(&f.csrf)?;
+    let name = f.name.trim();
+    if name.is_empty() || name.chars().count() > 100 {
+        return Err(bad("Give the organisation a name of up to 100 characters."));
+    }
+    let slug = f.slug.trim().to_lowercase();
+    if !valid_slug(&slug) {
+        return Err(bad(
+            "The slug needs 2 to 40 lowercase letters, digits or hyphens, starting with a letter or digit.",
+        ));
+    }
+    let email = auth::normalise_email(&f.admin_email).ok_or_else(|| bad("The admin email doesn't look right."))?;
+
+    let mut tx = state.db.w.begin().await?;
+    let taken: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM orgs WHERE slug = ?)").bind(&slug).fetch_one(&mut *tx).await?;
+    if taken {
+        return Err(bad(format!("The slug {slug} is taken.")));
+    }
+    let org_id = new_id();
+    sqlx::query("INSERT INTO orgs (id, slug, name, status, dek_wrapped, key_version, created_at, created_by) VALUES (?,?,?,'active',?,?,?,?)")
+        .bind(&org_id)
+        .bind(&slug)
+        .bind(name)
+        .bind(state.keys.new_wrapped_dek(&org_id))
+        .bind(KEY_VERSION)
+        .bind(now())
+        .bind(&user.id)
+        .execute(&mut *tx)
+        .await?;
+    let actor = user.actor(&client);
+    audit::append(
+        &mut tx,
+        &state.keys,
+        &actor,
+        Event::ok(PLATFORM, "platform.org_created").target("org", &org_id).detail(json!({"slug": slug, "name": name})),
+    )
+    .await?;
+    audit::append(
+        &mut tx,
+        &state.keys,
+        &actor,
+        Event::ok(&org_id, "org.created").target("org", &org_id).detail(json!({"slug": slug, "name": name})),
+    )
+    .await?;
+    grant_admin(&mut tx, &state, &actor, &org_id, &email).await?;
+    tx.commit().await?;
+
+    state.mailer.send_in_background(auth::invite_mail(&state, &email, &format!("{name} (as organisation admin)")));
+    Ok(Redirect::to(&format!("/admin/orgs/{org_id}")).into_response())
+}
+
+/// Makes `email` an admin of the org, creating the user if needed. Audits in both chains.
+async fn grant_admin(
+    conn: &mut SqliteConnection,
+    state: &AppState,
+    actor: &Actor,
+    org_id: &str,
+    email: &str,
+) -> AppResult<()> {
+    let (u, created) = auth::ensure_user(&mut *conn, email).await?;
+    if u.status == "disabled" {
+        return Err(bad(format!("{email} is disabled.")));
+    }
+    let prior: Option<String> = sqlx::query_scalar("SELECT role FROM org_members WHERE org_id = ? AND user_id = ?")
+        .bind(org_id)
+        .bind(&u.id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    sqlx::query(
+        "INSERT INTO org_members (org_id, user_id, role, added_at, added_by) VALUES (?, ?, 'admin', ?, ?) \
+         ON CONFLICT (org_id, user_id) DO UPDATE SET role = 'admin'",
+    )
+    .bind(org_id)
+    .bind(&u.id)
+    .bind(now())
+    .bind(actor.id.as_deref().unwrap_or("system"))
+    .execute(&mut *conn)
+    .await?;
+    let detail = json!({"email": email, "role": "admin", "previous_role": prior, "new_user": created});
+    audit::append(
+        &mut *conn,
+        &state.keys,
+        actor,
+        Event::ok(PLATFORM, "platform.org_admin_added")
+            .target("user", &u.id)
+            .detail(json!({"org": org_id, "email": email})),
+    )
+    .await?;
+    audit::append(
+        &mut *conn,
+        &state.keys,
+        actor,
+        Event::ok(org_id, "member.added").target("user", &u.id).detail(detail),
+    )
+    .await?;
+    Ok(())
+}
+
+async fn load_org(state: &AppState, id: &str) -> AppResult<(String, String, String)> {
+    sqlx::query_as("SELECT slug, name, status FROM orgs WHERE id = ?")
+        .bind(id)
+        .fetch_optional(&state.db.r)
+        .await?
+        .ok_or(AppError::NotFound)
+}
+
+async fn org_detail(State(state): State<AppState>, user: CurrentUser, Path(id): Path<String>) -> AppResult<Markup> {
+    user.require_platform_admin()?;
+    let (slug, name, status) = load_org(&state, &id).await?;
+    let admins: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT u.id, u.email, u.status FROM org_members m JOIN users u ON u.id = m.user_id \
+         WHERE m.org_id = ? AND m.role = 'admin' ORDER BY u.email",
+    )
+    .bind(&id)
+    .fetch_all(&state.db.r)
+    .await?;
+    let members: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM org_members WHERE org_id = ?")
+        .bind(&id)
+        .fetch_one(&state.db.r)
+        .await?;
+    let spaces: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM spaces WHERE org_id = ?").bind(&id).fetch_one(&state.db.r).await?;
+
+    Ok(ui::page(
+        &name,
+        Some(&user),
+        html! {
+            div.crumbs { a href="/admin" { "Platform admin" } " / " (name) }
+            h1 { (name) " " @if status != "active" { span.badge.warn { (status) } } }
+            div.card {
+                p { "Slug " code { (slug) } ". " (members) " members, " (spaces) " spaces." }
+                form.inline method="post" action={ "/admin/orgs/" (id) "/rename" } {
+                    (ui::csrf(&user))
+                    label { "Rename" input type="text" name="name" value=(name) required maxlength="100"; }
+                    button.secondary type="submit" { "Save" }
+                }
+            }
+            h2 { "Organisation admins" }
+            table {
+                tr { th { "Email" } th { "Status" } th { "" } }
+                @for (uid, email, ustatus) in &admins {
+                    tr {
+                        td { (email) }
+                        td { span.badge { (ustatus) } }
+                        td.actions {
+                            @if admins.len() > 1 {
+                                form method="post" action={ "/admin/orgs/" (id) "/admins/" (uid) "/remove" } {
+                                    (ui::csrf(&user))
+                                    button.danger type="submit" { "Remove from org" }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            div.card {
+                form.inline method="post" action={ "/admin/orgs/" (id) "/admins" } {
+                    (ui::csrf(&user))
+                    label { "Invite another admin" input type="email" name="email" required; }
+                    button type="submit" { "Invite" }
+                }
+            }
+            h2 { "Status" }
+            div.card {
+                form.inline method="post" action={ "/admin/orgs/" (id) "/status" } {
+                    (ui::csrf(&user))
+                    @if status == "active" {
+                        input type="hidden" name="status" value="suspended";
+                        span.muted { "Suspending blocks members from the org and stops its tokens publishing. Nothing is deleted." }
+                        button.danger type="submit" { "Suspend" }
+                    } @else {
+                        input type="hidden" name="status" value="active";
+                        button type="submit" { "Reactivate" }
+                    }
+                }
+            }
+        },
+    ))
+}
+
+#[derive(Deserialize)]
+struct NameForm {
+    #[serde(rename = "_csrf")]
+    csrf: String,
+    name: String,
+}
+
+async fn rename_org(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    client: Client,
+    Path(id): Path<String>,
+    Form(f): Form<NameForm>,
+) -> AppResult<Response> {
+    user.require_platform_admin()?;
+    user.check_csrf(&f.csrf)?;
+    let name = f.name.trim();
+    if name.is_empty() || name.chars().count() > 100 {
+        return Err(bad("Give the organisation a name of up to 100 characters."));
+    }
+    let (_, old, _) = load_org(&state, &id).await?;
+    let mut tx = state.db.w.begin().await?;
+    sqlx::query("UPDATE orgs SET name = ? WHERE id = ?").bind(name).bind(&id).execute(&mut *tx).await?;
+    let actor = user.actor(&client);
+    let detail = json!({"from": old, "to": name});
+    audit::append(
+        &mut tx,
+        &state.keys,
+        &actor,
+        Event::ok(PLATFORM, "platform.org_renamed").target("org", &id).detail(detail.clone()),
+    )
+    .await?;
+    audit::append(&mut tx, &state.keys, &actor, Event::ok(&id, "org.renamed").target("org", &id).detail(detail))
+        .await?;
+    tx.commit().await?;
+    Ok(Redirect::to(&format!("/admin/orgs/{id}")).into_response())
+}
+
+#[derive(Deserialize)]
+struct StatusForm {
+    #[serde(rename = "_csrf")]
+    csrf: String,
+    status: String,
+}
+
+async fn set_status(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    client: Client,
+    Path(id): Path<String>,
+    Form(f): Form<StatusForm>,
+) -> AppResult<Response> {
+    user.require_platform_admin()?;
+    user.check_csrf(&f.csrf)?;
+    if f.status != "active" && f.status != "suspended" {
+        return Err(bad("Unknown status."));
+    }
+    load_org(&state, &id).await?;
+    let mut tx = state.db.w.begin().await?;
+    sqlx::query("UPDATE orgs SET status = ? WHERE id = ?").bind(&f.status).bind(&id).execute(&mut *tx).await?;
+    let actor = user.actor(&client);
+    let action = if f.status == "active" { "reactivated" } else { "suspended" };
+    audit::append(
+        &mut tx,
+        &state.keys,
+        &actor,
+        Event::ok(PLATFORM, &format!("platform.org_{action}")).target("org", &id),
+    )
+    .await?;
+    audit::append(&mut tx, &state.keys, &actor, Event::ok(&id, &format!("org.{action}")).target("org", &id)).await?;
+    tx.commit().await?;
+    Ok(Redirect::to(&format!("/admin/orgs/{id}")).into_response())
+}
+
+#[derive(Deserialize)]
+struct EmailForm {
+    #[serde(rename = "_csrf")]
+    csrf: String,
+    email: String,
+}
+
+async fn add_admin(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    client: Client,
+    Path(id): Path<String>,
+    Form(f): Form<EmailForm>,
+) -> AppResult<Response> {
+    user.require_platform_admin()?;
+    user.check_csrf(&f.csrf)?;
+    let email = auth::normalise_email(&f.email).ok_or_else(|| bad("That email doesn't look right."))?;
+    let (_, name, _) = load_org(&state, &id).await?;
+    let mut tx = state.db.w.begin().await?;
+    grant_admin(&mut tx, &state, &user.actor(&client), &id, &email).await?;
+    tx.commit().await?;
+    state.mailer.send_in_background(auth::invite_mail(&state, &email, &format!("{name} (as organisation admin)")));
+    Ok(Redirect::to(&format!("/admin/orgs/{id}")).into_response())
+}
+
+#[derive(Deserialize)]
+struct CsrfForm {
+    #[serde(rename = "_csrf")]
+    csrf: String,
+}
+
+async fn remove_admin(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    client: Client,
+    Path((id, user_id)): Path<(String, String)>,
+    Form(f): Form<CsrfForm>,
+) -> AppResult<Response> {
+    user.require_platform_admin()?;
+    user.check_csrf(&f.csrf)?;
+    let mut tx = state.db.w.begin().await?;
+    let admins: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM org_members WHERE org_id = ? AND role = 'admin'")
+        .bind(&id)
+        .fetch_one(&mut *tx)
+        .await?;
+    let is_admin: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM org_members WHERE org_id = ? AND user_id = ? AND role = 'admin')",
+    )
+    .bind(&id)
+    .bind(&user_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !is_admin {
+        return Err(AppError::NotFound);
+    }
+    if admins <= 1 {
+        return Err(bad("That's the organisation's last admin. Invite another admin first."));
+    }
+    sqlx::query("DELETE FROM org_members WHERE org_id = ? AND user_id = ?")
+        .bind(&id)
+        .bind(&user_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM space_members WHERE user_id = ? AND space_id IN (SELECT id FROM spaces WHERE org_id = ?)")
+        .bind(&user_id)
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
+    let actor = user.actor(&client);
+    audit::append(
+        &mut tx,
+        &state.keys,
+        &actor,
+        Event::ok(PLATFORM, "platform.org_admin_removed").target("user", &user_id).detail(json!({"org": id})),
+    )
+    .await?;
+    audit::append(&mut tx, &state.keys, &actor, Event::ok(&id, "member.removed").target("user", &user_id)).await?;
+    tx.commit().await?;
+    Ok(Redirect::to(&format!("/admin/orgs/{id}")).into_response())
+}
+
+async fn add_platform_admin(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    client: Client,
+    Form(f): Form<EmailForm>,
+) -> AppResult<Response> {
+    user.require_platform_admin()?;
+    user.check_csrf(&f.csrf)?;
+    let email = auth::normalise_email(&f.email).ok_or_else(|| bad("That email doesn't look right."))?;
+    let mut tx = state.db.w.begin().await?;
+    let (u, _) = auth::ensure_user(&mut tx, &email).await?;
+    sqlx::query("UPDATE users SET is_platform_admin = 1 WHERE id = ?").bind(&u.id).execute(&mut *tx).await?;
+    audit::append(
+        &mut tx,
+        &state.keys,
+        &user.actor(&client),
+        Event::ok(PLATFORM, "platform.admin_added").target("user", &u.id).detail(json!({"email": email})),
+    )
+    .await?;
+    tx.commit().await?;
+    state.mailer.send_in_background(auth::invite_mail(&state, &email, "PublicServe (as platform admin)"));
+    Ok(Redirect::to("/admin").into_response())
+}
+
+async fn remove_platform_admin(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    client: Client,
+    Path(user_id): Path<String>,
+    Form(f): Form<CsrfForm>,
+) -> AppResult<Response> {
+    user.require_platform_admin()?;
+    user.check_csrf(&f.csrf)?;
+    if user_id == user.id {
+        return Err(bad("You can't remove yourself. Ask another platform admin."));
+    }
+    let mut tx = state.db.w.begin().await?;
+    let n = sqlx::query("UPDATE users SET is_platform_admin = 0 WHERE id = ? AND is_platform_admin = 1")
+        .bind(&user_id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    if n == 0 {
+        return Err(AppError::NotFound);
+    }
+    audit::append(
+        &mut tx,
+        &state.keys,
+        &user.actor(&client),
+        Event::ok(PLATFORM, "platform.admin_removed").target("user", &user_id),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Redirect::to("/admin").into_response())
+}
+
+async fn audit_page(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    client: Client,
+    Query(q): Query<BeforeQuery>,
+) -> AppResult<Markup> {
+    user.require_platform_admin()?;
+    let rows = audit::page(&state.db.r, PLATFORM, q.before, 100).await?;
+    let mut tx = state.db.w.begin().await?;
+    audit::append(&mut tx, &state.keys, &user.actor(&client), Event::ok(PLATFORM, "audit.read")).await?;
+    tx.commit().await?;
+    Ok(ui::page(
+        "Platform audit",
+        Some(&user),
+        html! {
+            div.crumbs { a href="/admin" { "Platform admin" } " / audit" }
+            h1 { "Platform audit log" }
+            p.muted { "Sign-ins, organisation changes and platform admin changes. Organisation activity is in each organisation's own log." }
+            (ui::audit_table(&rows, "/admin/audit"))
+        },
+    ))
+}
