@@ -72,7 +72,7 @@ reverse proxy (TLS) ──▶ container :8080 ──▶ /data
                                              └── tmp/             upload staging
 ```
 
-- **Image.** `ghcr.io/<owner>/publicserve`, multi-arch (amd64, arm64), distroless, runs as non-root UID 65532. The root filesystem can be read-only; only `/data` is written.
+- **Image.** `ghcr.io/<owner>/publicserve`, multi-arch (amd64, arm64). A static musl binary on `distroless/static`, so there is no glibc or OpenSSL to patch. Runs as non-root UID 65532. The root filesystem can be read-only; only `/data` is written.
 - **Tags.** `edge` from `main`, `X.Y.Z`, `X.Y` and `latest` from `vX.Y.Z` git tags, plus `sha-<short>`.
 - **Supply chain.** CI runs `cargo fmt`, `clippy -D warnings`, tests and `cargo deny`. The release workflow builds with SBOM and provenance attestations and fails on HIGH or CRITICAL findings from a Trivy scan.
 - **Health.** `GET /healthz` checks the database. The image's `HEALTHCHECK` runs `publicserve healthcheck`, because distroless has no curl.
