@@ -2,6 +2,8 @@
 
 Self-hosted portal for HTML reports. Publish rendered Quarto, pandoc or notebook output, control who reads it, and keep a tamper-evident record of every read.
 
+Website: https://thomasteoh.github.io/publicserve/
+
 One Rust binary in a 33 MB distroless image. SQLite and encrypted report files live on one volume. `PRD.md` governs scope.
 
 ## Run it

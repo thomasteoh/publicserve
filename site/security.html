@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Security and privacy · PublicServe</title>
+<meta name="description" content="How PublicServe isolates untrusted report HTML, encrypts content, separates the operator from the data, and makes its audit log tamper-evident. Including what it can't protect against.">
+<meta name="referrer" content="no-referrer">
+<link rel="icon" href="img/mark.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<header class="nav">
+  <div class="wrap">
+    <a class="brand" href="./"><img src="img/mark.svg" alt=""> PublicServe</a>
+    <nav>
+      <a href="./#how">How it works</a>
+      <a href="./#features">Features</a>
+      <a href="security.html">Security</a>
+      <a href="./#quickstart">Quick start</a>
+      <a class="btn-sm" href="https://github.com/thomasteoh/publicserve">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<div class="pagehead">
+  <div class="wrap">
+    <h1>Security and privacy</h1>
+    <p>Anyone who can publish a report can put arbitrary HTML and JavaScript in front of everyone who reads it. Everything below starts from that fact.</p>
+  </div>
+</div>
+
+<section>
+  <div class="wrap prose">
+
+    <h2>Report content runs sandboxed</h2>
+    <p>The viewer shows a report inside an iframe with <code>sandbox="allow-scripts allow-popups allow-downloads"</code>. The report's own responses carry the same sandbox in their <code>Content-Security-Policy</code>, so it applies even when someone opens the content URL directly.</p>
+    <p>Leaving out <code>allow-same-origin</code> puts the report in an opaque origin. Its script runs, so Plotly, D3 and htmlwidgets work. But it can't read cookies or local storage, can't touch the page around it, and can't make authenticated calls to PublicServe. That one missing token is the whole security property. There's no setting to add it back, and there won't be.</p>
+    <p>By default the content policy also blocks loading from or sending to any other host, and blocks form submissions. That stops a report from sending what it can see somewhere else, and it stops a CDN learning who reads which report. Organisations whose reports pull libraries from a CDN can allow those hosts by name.</p>
+    <div class="note">The repository's <code>e2e/sandbox-probe.js</code> publishes a report that tries each of these escapes and checks the results in Chromium. Script runs; cookie, storage, parent page, API and external requests are all blocked.</div>
+
+    <h2>Capability URLs, re-checked on every request</h2>
+    <p>A sandboxed document's requests count as cross-site, so browsers don't send the session cookie with them. Instead, the viewer gives the iframe a URL containing a capability: the reader's id, an expiry two hours out, and an HMAC over both plus the version id. Relative links inside the report keep that prefix, which is how a multi-file site's stylesheets and images load.</p>
+    <p>The capability alone isn't enough. Each request also checks that the reader is still active and can still read that space. Remove someone and their open tabs stop loading on the next request. A leaked capability gives at most two hours of read access to one version, and only while the named reader keeps access. <code>Referrer-Policy: no-referrer</code> keeps it out of headers when a reader follows an external link.</p>
+
+    <h2>Uploads are validated with fixed limits</h2>
+    <table>
+      <tr><th>Check</th><th>Limit</th></tr>
+      <tr><td>Upload size</td><td>250 MB</td></tr>
+      <tr><td>Files per version</td><td>2,000</td></tr>
+      <tr><td>Path depth</td><td>20</td></tr>
+      <tr><td>Expansion ratio</td><td>100:1, measured on bytes actually inflated, not on the zip header</td></tr>
+      <tr><td>Paths</td><td>No absolute paths, <code>..</code>, backslashes, drive letters, control characters or duplicates</td></tr>
+      <tr><td>Symlinks</td><td>Rejected</td></tr>
+    </table>
+    <p>These are constants in the code, not settings. A settings screen that can switch off zip-bomb protection is itself an attack surface. A version becomes visible in one database transaction, so a failed upload never leaves a half-published report.</p>
+
+    <h2>Content is encrypted per organisation</h2>
+    <p>Each organisation gets its own random 256-bit data key, stored wrapped under a key derived from the instance's master key. Report files are encrypted with AES-256-GCM in 64 KiB chunks. Each file's storage location is bound in as associated data, so swapping two files on disk makes both fail to decrypt, and so does truncating one.</p>
+    <p>Whoever operates the disk or bucket underneath sees ciphertext. Backups hold ciphertext too, so they're only as sensitive as wherever the master key is kept.</p>
+
+    <h2>The operator is kept out of the data</h2>
+    <ul>
+      <li>The <strong>platform admin</strong> creates organisations and invites their admins. They see organisation names and member counts, not spaces, report titles or ordinary members.</li>
+      <li>If a platform admin needs to read an organisation's reports, an org admin has to add them as a member, and that goes in the organisation's own audit log.</li>
+      <li><strong>Auditors</strong> read and export the audit log but can't open content. Separating the reading function from the auditing function is deliberate.</li>
+      <li><strong>Publish tokens</strong> belong to one space, always expire, and can only publish. A token stolen from CI can push a report; it can't read anything.</li>
+    </ul>
+
+    <h2>Sign-in without passwords</h2>
+    <p>People sign in with a single-use link emailed to them, valid for 15 minutes. Opening the link shows a button that sends a POST, because mail security scanners prefetch links and would otherwise use them up. The sign-in page responds identically for known and unknown addresses, and emails are sent off the request path, so neither the response nor its timing reveals who has an account. Requests are rate limited per address and per IP.</p>
+    <p>Sessions live on the server. The browser holds a random token in an <code>HttpOnly</code>, <code>Secure</code>, <code>SameSite=Lax</code> cookie with the <code>__Host-</code> prefix; the database holds only its hash. Every form carries a CSRF token, and every state-changing request must come from PublicServe's own origin.</p>
+    <p>The first platform admin is the address set in <code>PUBLICSERVE_BOOTSTRAP_ADMIN_EMAIL</code>. Nobody else can sign in until that account exists, so there's no race to register first.</p>
+
+    <h2>The audit log is tamper-evident</h2>
+    <p>Each organisation has its own chain of events, and the platform has one. Every event's HMAC covers the previous event's HMAC and the event itself. Events are written in the same transaction as the change they describe, so a change can't happen without its record. Database triggers refuse updates and deletes on the audit table.</p>
+    <p><code>publicserve audit-verify</code> walks every chain and reports the first break. Org admins and auditors can export their chain as JSON Lines and verify it offline. Reading and exporting the log are themselves audit events.</p>
+
+    <h2>Personal data held</h2>
+    <p>Email address, an optional display name, session metadata, and audit metadata including IP address and user agent. IP recording can be set to full, truncated to /24 and /48, or off. PublicServe makes no outbound calls except to the SMTP server you configure: no telemetry, no update checks, and no fonts or scripts from CDNs. This website follows the same rule.</p>
+
+    <h2>What it doesn't protect against</h2>
+    <ul>
+      <li><strong>Anyone who can read a report can copy it.</strong> Save as, view source, screenshots and photographs all work. No product setting changes that.</li>
+      <li><strong>Email account takeover.</strong> Whoever controls a person's mailbox can sign in as them. That's the cost of magic links. A second factor isn't built yet.</li>
+      <li><strong>Someone holding both the database and the master key</strong> can rewrite the audit log and re-chain it. The chain proves nothing was changed without the key. A daily digest emailed to org admins, so a rewrite would have to beat a copy the attacker doesn't control, is on the roadmap.</li>
+      <li><strong>Browser sandbox bugs.</strong> The iframe sandbox is the main defence. An optional separate content domain, so a sandbox bug would land somewhere with no PublicServe cookies at all, is planned.</li>
+      <li><strong>Reports that need localStorage or cookies</strong> break under the sandbox, because those APIs throw instead of failing quietly. PublicServe warns at upload when a report's script mentions them.</li>
+    </ul>
+
+    <h2>Reporting a vulnerability</h2>
+    <p>Please report security issues privately through <a href="https://github.com/thomasteoh/publicserve/security/advisories/new">GitHub security advisories</a> rather than in a public issue.</p>
+  </div>
+</section>
+
+<footer>
+  <div class="wrap">
+    <a class="brand" href="./"><img src="img/mark.svg" alt="" width="24" height="24"> PublicServe</a>
+    <span>MIT licensed. Written in Rust.</span>
+    <div class="links">
+      <a href="./">Home</a>
+      <a href="https://github.com/thomasteoh/publicserve">GitHub</a>
+      <a href="https://github.com/thomasteoh/publicserve/blob/main/PRD.md">PRD</a>
+    </div>
+  </div>
+</footer>
+
+</body>
+</html>

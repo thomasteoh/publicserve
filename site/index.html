@@ -1,0 +1,245 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PublicServe · Self-hosted portal for HTML reports</title>
+<meta name="description" content="Publish Quarto, R Markdown and notebook reports from CI, control who reads them, and keep a tamper-evident record of every read. One container, one volume.">
+<meta name="referrer" content="no-referrer">
+<meta property="og:title" content="PublicServe">
+<meta property="og:description" content="Self-hosted portal for HTML reports, with sandboxed viewing and a tamper-evident audit log.">
+<meta property="og:image" content="img/viewer.png">
+<link rel="icon" href="img/mark.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<header class="nav">
+  <div class="wrap">
+    <a class="brand" href="./"><img src="img/mark.svg" alt=""> PublicServe</a>
+    <nav>
+      <a href="#how">How it works</a>
+      <a href="#features">Features</a>
+      <a href="security.html">Security</a>
+      <a href="#quickstart">Quick start</a>
+      <a class="btn-sm" href="https://github.com/thomasteoh/publicserve">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<div class="hero">
+  <div class="wrap">
+    <span class="eyebrow">Open source · MIT · One container</span>
+    <h1>Share HTML reports and know who read them.</h1>
+    <p class="lede">PublicServe hosts your rendered Quarto, R Markdown, pandoc and notebook reports. Publish from CI with one <code>curl</code>, decide who can open each one, and keep a tamper-evident record of every read. You run it, so your reports stay on your infrastructure.</p>
+    <div class="cta">
+      <a class="btn primary" href="#quickstart">Run it in five minutes</a>
+      <a class="btn ghost" href="https://github.com/thomasteoh/publicserve">View the source</a>
+    </div>
+    <div class="shot">
+      <div class="frame">
+        <div class="bar"><i></i><i></i><i></i><span>reports.acme.example/o/acme/s/finance/r/q3-board-pack</span></div>
+        <img src="img/viewer.png" width="1280" height="800" alt="A Quarto board pack open in the PublicServe viewer, with title, version date and publisher above the report.">
+      </div>
+    </div>
+  </div>
+</div>
+
+<section class="problem">
+  <div class="wrap">
+    <p class="kicker">The problem</p>
+    <h2>Rendered reports end up in places with no access control and no record.</h2>
+    <p class="intro">A regulated client eventually asks who opened a report, when, and whether they were allowed to. The usual places can't answer.</p>
+    <div class="grid three">
+      <div class="card"><h3>Email attachments</h3><p>No record once a report is forwarded, and an HTML file with embedded Plotly charts soon passes the size limit.</p></div>
+      <div class="card"><h3>SharePoint and Teams</h3><p>Renders HTML badly and often strips the scripts that make the charts interactive.</p></div>
+      <div class="card"><h3>A bucket or static site</h3><p>No identity and no audit trail. A public URL stays public for as long as it exists.</p></div>
+    </div>
+  </div>
+</section>
+
+<section id="how" class="alt">
+  <div class="wrap">
+    <p class="kicker">How it works</p>
+    <h2>Render as usual. Publish with one request. Readers sign in by email.</h2>
+    <p class="intro">PublicServe doesn't run R or Python. It hosts what your tools already produce.</p>
+    <div class="steps">
+      <div class="step">
+        <h3>Render</h3>
+        <p>Produce a single self-contained HTML file. A zipped multi-page site also works.</p>
+<pre><span class="c"># _quarto.yml</span>
+<span class="k">format</span>:
+  <span class="k">html</span>:
+    <span class="k">embed-resources</span>: <span class="s">true</span></pre>
+      </div>
+      <div class="step">
+        <h3>Publish</h3>
+        <p>A publish token belongs to one space and can only publish. Add this as the last step of your pipeline.</p>
+<pre>curl -fsS -X POST \
+  <span class="s">"$PS_URL/api/v1/reports/q3/versions"</span> \
+  -H <span class="s">"Authorization: Bearer $PS_TOKEN"</span> \
+  -H <span class="s">"Content-Type: text/html"</span> \
+  -H <span class="s">"X-PublicServe-Promote: true"</span> \
+  --data-binary @report.html</pre>
+      </div>
+      <div class="step">
+        <h3>Read</h3>
+        <p>People you've added sign in with a link sent to their email, so there are no passwords to manage. Each open writes an audit event naming the reader.</p>
+<pre><span class="c">content.view</span>  bob@acme.test
+  version  01M8H35DVTZT…
+  path     q3.html
+  ip       203.0.113.24</pre>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="features">
+  <div class="wrap">
+    <p class="kicker">Features</p>
+    <h2>Built for teams who have to answer to an auditor.</h2>
+    <div class="grid three">
+      <div class="card">
+        <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg></div>
+        <h3>Organisations and spaces</h3>
+        <p>Each organisation has its own members, spaces and audit log. A space is closed by default: only the people you add can see it exists.</p>
+      </div>
+      <div class="card">
+        <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l8 4v5c0 5-3.5 8-8 9-4.5-1-8-4-8-9V7z"/></svg></div>
+        <h3>Sandboxed reports</h3>
+        <p>Report JavaScript runs, so Plotly and htmlwidgets work. It can't read the session, call the app as the reader, or send data to another site.</p>
+      </div>
+      <div class="card">
+        <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 12l2 2 4-4"/><path d="M4 6h16M4 18h16"/></svg></div>
+        <h3>Tamper-evident audit</h3>
+        <p>Every sign-in, publish, permission change and read is chained to the event before it with an HMAC. Export it and verify it offline.</p>
+      </div>
+      <div class="card">
+        <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg></div>
+        <h3>Encrypted at rest</h3>
+        <p>Each organisation's reports are encrypted with its own key. Whoever runs the disk or bucket underneath can't read them.</p>
+      </div>
+      <div class="card">
+        <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4h16v16H4z"/><path d="M4 9h16M9 20V9"/></svg></div>
+        <h3>Versions you can roll back</h3>
+        <p>Every upload is an immutable version. Publish a draft without touching the current one, then promote it when it's checked.</p>
+      </div>
+      <div class="card">
+        <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.8-3.5 3.4-5.5 6.5-5.5s5.7 2 6.5 5.5"/><path d="M17 8h5M19.5 5.5v5"/></svg></div>
+        <h3>Operator kept out of the data</h3>
+        <p>The platform admin creates organisations and invites their admins, but can't see spaces or reports. Auditors read the log, never the content.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="alt">
+  <div class="wrap grid two">
+    <div>
+      <p class="kicker">Proof, not promises</p>
+      <h2>We publish a hostile report and check what it can reach.</h2>
+      <p class="intro">The repository includes a probe report that tries every escape route a malicious author would try. A Playwright script publishes it and opens it in Chromium. Here's what it reported:</p>
+      <ul class="results">
+        <li><b class="yes">runs</b> Its own JavaScript, so interactive charts work</li>
+        <li><b class="no">blocked</b> Reading the session cookie</li>
+        <li><b class="no">blocked</b> Writing to localStorage</li>
+        <li><b class="no">blocked</b> Reaching into the page around it</li>
+        <li><b class="no">blocked</b> Calling the app's API as the reader</li>
+        <li><b class="no">blocked</b> Sending data to another site</li>
+      </ul>
+      <a href="security.html">How the sandbox works, and what it can't stop</a>
+    </div>
+    <div class="frame full">
+      <div class="bar"><i></i><i></i><i></i><span>…/r/sandbox-probe</span></div>
+      <img src="img/probe.png" width="1600" height="440" loading="lazy" alt="The sandbox probe report showing script ran while cookie, storage, parent, exfiltration and API access were blocked.">
+    </div>
+  </div>
+</section>
+
+<section>
+  <div class="wrap">
+    <p class="kicker">A look around</p>
+    <h2>Plain pages that work without JavaScript.</h2>
+    <p class="intro">The app UI runs no script at all, which lets its content security policy forbid scripts entirely.</p>
+    <div class="gallery">
+      <figure>
+        <div class="frame full"><div class="bar"><i></i><i></i><i></i><span>…/o/acme/s/finance</span></div><img src="img/space.png" loading="lazy" alt="A space page listing reports, a publish form and space members."></div>
+        <figcaption><strong>Spaces.</strong> Reports, a publish form for publishers, and member management for managers.</figcaption>
+      </figure>
+      <figure>
+        <div class="frame full"><div class="bar"><i></i><i></i><i></i><span>…/o/acme/audit</span></div><img src="img/audit.png" loading="lazy" alt="The organisation audit log with actor, action, target and IP."></div>
+        <figcaption><strong>Audit log.</strong> Who did what, to which object, from where. Exports as JSON Lines with the chain MACs included.</figcaption>
+      </figure>
+      <figure>
+        <div class="frame full"><div class="bar"><i></i><i></i><i></i><span>…/o/acme/tokens</span></div><img src="img/token.png" loading="lazy" alt="A newly created publish token with a ready-to-paste curl command."></div>
+        <figcaption><strong>Publish tokens.</strong> Shown once, tied to one space, always expiring. The page hands you the curl command.</figcaption>
+      </figure>
+      <figure>
+        <div class="frame full"><div class="bar"><i></i><i></i><i></i><span>…/admin</span></div><img src="img/platform-admin.png" loading="lazy" alt="The platform admin page listing organisations with member counts only."></div>
+        <figcaption><strong>Platform admin.</strong> Organisations and their admins, with member counts. Nothing inside them.</figcaption>
+      </figure>
+    </div>
+  </div>
+</section>
+
+<section id="quickstart" class="alt">
+  <div class="wrap">
+    <p class="kicker">Quick start</p>
+    <h2>One container, one volume, a reverse proxy for TLS.</h2>
+    <p class="intro">The image is 33 MB, runs as a non-root user and only writes to <code>/data</code>. Caddy fetches the certificate.</p>
+<pre><span class="c"># compose.yaml</span>
+<span class="k">services</span>:
+  <span class="k">publicserve</span>:
+    <span class="k">image</span>: <span class="s">ghcr.io/thomasteoh/publicserve:edge</span>
+    <span class="k">read_only</span>: <span class="s">true</span>
+    <span class="k">environment</span>:
+      <span class="k">PUBLICSERVE_BASE_URL</span>: <span class="s">https://reports.example.com</span>
+      <span class="k">PUBLICSERVE_MASTER_KEY_FILE</span>: <span class="s">/run/secrets/master_key</span>
+      <span class="k">PUBLICSERVE_BOOTSTRAP_ADMIN_EMAIL</span>: <span class="s">you@example.com</span>
+      <span class="k">PUBLICSERVE_SMTP_URL</span>: <span class="s">smtps://user:pass@smtp.example.com:465</span>
+      <span class="k">PUBLICSERVE_MAIL_FROM</span>: <span class="s">PublicServe &lt;reports@example.com&gt;</span>
+      <span class="k">PUBLICSERVE_TRUSTED_PROXIES</span>: <span class="s">172.16.0.0/12</span>
+    <span class="k">volumes</span>: [<span class="s">publicserve:/data</span>]
+    <span class="k">secrets</span>: [<span class="s">master_key</span>]
+  <span class="k">caddy</span>:
+    <span class="k">image</span>: <span class="s">caddy:2</span>
+    <span class="k">command</span>: <span class="s">caddy reverse-proxy --from reports.example.com --to publicserve:8080</span>
+    <span class="k">ports</span>: [<span class="s">"80:80"</span>, <span class="s">"443:443"</span>]
+<span class="k">volumes</span>: { <span class="k">publicserve</span>: {} }
+<span class="k">secrets</span>:
+  <span class="k">master_key</span>: { <span class="k">file</span>: <span class="s">./master_key</span> }  <span class="c"># docker run --rm ghcr.io/thomasteoh/publicserve:edge gen-key > master_key</span></pre>
+    <p style="margin-top:1.5rem">Then sign in at <code>/login</code> with the bootstrap address. You become the platform admin. Create an organisation, name its admin, and they take it from there.</p>
+    <div class="note warn">Keep the master key outside the volume and back it up separately. Without it, the stored reports can't be decrypted.</div>
+  </div>
+</section>
+
+<section>
+  <div class="wrap">
+    <p class="kicker">Status</p>
+    <h2>What works today, and what's next.</h2>
+    <p class="intro">PublicServe is early. The scope is set by the <a href="https://github.com/thomasteoh/publicserve/blob/main/PRD.md">product requirements</a>, and changes there before they change in code.</p>
+    <div class="roadmap">
+      <div class="phase"><span class="tag done">Done</span><p><strong>Identity and tenancy.</strong> Magic-link sign-in, sessions, platform admin, organisations, members and roles, audit chain and verification.</p></div>
+      <div class="phase"><span class="tag done">Done</span><p><strong>Publishing and viewing.</strong> Spaces, reports and versions, browser upload, publish API and tokens, encrypted storage, sandboxed viewer.</p></div>
+      <div class="phase"><span class="tag next">Next</span><p><strong>Storage and isolation.</strong> Optional separate content domain, S3 and Azure Blob storage, range requests for video.</p></div>
+      <div class="phase"><span class="tag next">Planned</span><p><strong>Sharing.</strong> Invite external readers to a single report, and expiring share links.</p></div>
+      <div class="phase"><span class="tag next">Planned</span><p><strong>Pull sources.</strong> Import reports from S3 or Azure prefixes on a schedule.</p></div>
+      <div class="phase"><span class="tag next">Planned</span><p><strong>Governance.</strong> Audit retention with checkpoints, a daily digest of the audit chain, key rotation, user erasure and export.</p></div>
+    </div>
+  </div>
+</section>
+
+<footer>
+  <div class="wrap">
+    <a class="brand" href="./"><img src="img/mark.svg" alt="" width="24" height="24"> PublicServe</a>
+    <span>MIT licensed. Written in Rust.</span>
+    <div class="links">
+      <a href="security.html">Security</a>
+      <a href="https://github.com/thomasteoh/publicserve">GitHub</a>
+      <a href="https://github.com/thomasteoh/publicserve/blob/main/PRD.md">PRD</a>
+    </div>
+  </div>
+</footer>
+
+</body>
+</html>

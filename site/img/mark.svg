@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" fill="none" role="img" aria-label="PublicServe">
+  <defs>
+    <linearGradient id="ps-bg" x1="0" y1="0" x2="48" y2="48" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3B82F6"/>
+      <stop offset="100%" stop-color="#1D4ED8"/>
+    </linearGradient>
+  </defs>
+  <rect width="48" height="48" rx="10" fill="url(#ps-bg)"/>
+  <path d="M7 7 H22 L28 13 V41 H7 Z" fill="white" opacity="0.95"/>
+  <path d="M22 7 L28 13 H22 Z" fill="#BFDBFE" opacity="0.8"/>
+  <rect x="10" y="19" width="14" height="2" rx="1" fill="#BFDBFE"/>
+  <rect x="10" y="24" width="12" height="2" rx="1" fill="#BFDBFE"/>
+  <rect x="10" y="29" width="9" height="2" rx="1" fill="#BFDBFE"/>
+  <path d="M31 24 H41 M36 19 L41 24 L36 29" stroke="white" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
