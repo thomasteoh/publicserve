@@ -4,7 +4,7 @@ Self-hosted portal for HTML reports. Publish rendered Quarto, pandoc or notebook
 
 Website: https://thomasteoh.github.io/publicserve/
 
-One Rust binary in a 33 MB distroless image. SQLite and encrypted report files live on one volume. `PRD.md` governs scope.
+One Rust binary in a 12 MB static distroless image. SQLite and encrypted report files live on one volume. `PRD.md` governs scope.
 
 ## Run it
 
