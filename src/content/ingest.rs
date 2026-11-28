@@ -136,13 +136,15 @@ fn extract_zip(upload: &Path, upload_size: u64, dest: &Path) -> Result<Vec<Prepa
 
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).map_err(|e| invalid(format!("Couldn't read zip entry {i}: {e}")))?;
+        let raw_name =
+            entry.name().map_err(|_| invalid(format!("Zip entry {i} has an unreadable name.")))?.into_owned();
         if entry.is_symlink() {
-            return Err(invalid(format!("Symlinks aren't allowed: {}", entry.name())));
+            return Err(invalid(format!("Symlinks aren't allowed: {raw_name}")));
         }
         if entry.is_dir() {
             continue;
         }
-        let name = clean_path(entry.name())?;
+        let name = clean_path(&raw_name)?;
         if name.starts_with("__MACOSX/") || name.ends_with("/.DS_Store") || name == ".DS_Store" {
             continue;
         }

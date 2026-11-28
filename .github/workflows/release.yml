@@ -28,20 +28,20 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Image name
         run: |
           echo "IMAGE=${REGISTRY}/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
           p=${{ matrix.platform }}; echo "PAIR=${p//\//-}" >> "$GITHUB_ENV"
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Build and push by digest
         id: build
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           platforms: ${{ matrix.platform }}
@@ -52,10 +52,11 @@ jobs:
           cache-to: type=gha,mode=max,scope=${{ env.PAIR }}
       - name: Record digest
         run: |
+          # Artifact file names can't contain ':', so drop the sha256: prefix.
           mkdir -p /tmp/digests
-          touch "/tmp/digests/${{ steps.build.outputs.digest }}"
-          echo "${{ steps.build.outputs.digest }}" > /tmp/digests/${PAIR}.digest
-      - uses: actions/upload-artifact@v4
+          digest="${{ steps.build.outputs.digest }}"
+          echo "${digest#sha256:}" > "/tmp/digests/${PAIR}.digest"
+      - uses: actions/upload-artifact@v7
         with:
           name: digest-${{ env.PAIR }}
           path: /tmp/digests/*
@@ -72,12 +73,12 @@ jobs:
     steps:
       - name: Image name
         run: echo "IMAGE=${REGISTRY}/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: /tmp/digests
           pattern: digest-*
           merge-multiple: true
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@v4
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -86,15 +87,15 @@ jobs:
       # Scan before anything is tagged, so a failing image never gets a name.
       - name: Scan amd64 image
         run: |
-          digest=$(cat /tmp/digests/linux-amd64.digest)
+          digest="sha256:$(cat /tmp/digests/linux-amd64.digest)"
           docker run --rm aquasec/trivy:0.76.2 image --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 \
             --username "${{ github.actor }}" --password "${{ secrets.GITHUB_TOKEN }}" \
             "${IMAGE}@${digest}"
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@v4
       - name: Tags
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ${{ env.IMAGE }}
           tags: |
@@ -108,13 +109,13 @@ jobs:
         run: |
           docker buildx imagetools create \
             $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
-            $(printf "${IMAGE}@sha256:%s " $(ls | grep -v '\.digest$' | sed 's/^sha256://'))
+            $(for f in *.digest; do printf "${IMAGE}@sha256:%s " "$(cat "$f")"; done)
       - name: Manifest digest
         id: digest
         run: |
           tag=$(jq -r '.tags[0]' <<< "$DOCKER_METADATA_OUTPUT_JSON")
           echo "digest=$(docker buildx imagetools inspect "$tag" --format '{{json .Manifest}}' | jq -r .digest)" >> "$GITHUB_OUTPUT"
-      - uses: actions/attest-build-provenance@v2
+      - uses: actions/attest-build-provenance@v4
         with:
           subject-name: ${{ env.IMAGE }}
           subject-digest: ${{ steps.digest.outputs.digest }}
