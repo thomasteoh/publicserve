@@ -1,0 +1,12 @@
+<!doctype html><html><head><title>Probe</title><link rel="stylesheet" href="https://cdn.example.com/x.css"></head>
+<body><h1>Sandbox probe</h1><ul id="out"></ul>
+<script>
+function log(k,v){var li=document.createElement('li');li.id=k;li.textContent=k+': '+v;document.getElementById('out').appendChild(li);}
+log('script', 'ran');
+try { log('cookie', 'READ:' + document.cookie); } catch(e) { log('cookie', 'blocked ' + e.name); }
+try { localStorage.setItem('a','b'); log('storage', 'WRITABLE'); } catch(e) { log('storage', 'blocked ' + e.name); }
+try { log('origin', String(window.origin)); } catch(e) { log('origin', 'err'); }
+try { parent.document.title; log('parent', 'REACHABLE'); } catch(e) { log('parent', 'blocked ' + e.name); }
+fetch('/account', {credentials:'include'}).then(r=>r.text()).then(t=>log('fetch_account', t.includes('Active sessions') ? 'LEAKED' : 'no session (' + t.length + ' bytes)')).catch(e=>log('fetch_account','blocked ' + e.name));
+fetch('https://example.com/beacon').then(()=>log('exfil','SENT')).catch(e=>log('exfil','blocked ' + e.name));
+</script></body></html>

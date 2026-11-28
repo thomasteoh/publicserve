@@ -233,7 +233,7 @@ The crawl idea from v1, done so it doesn't punch holes in the security model. An
 `/o/{org}/s/{space}/r/{report}` renders the app chrome (title, version picker, publisher, date) and an iframe:
 
 ```html
-<iframe sandbox="allow-scripts allow-forms allow-popups allow-downloads"
+<iframe sandbox="allow-scripts allow-popups allow-downloads"
         allow="fullscreen" src="/c/{cap}/{versionId}/{entrypoint}">
 ```
 
@@ -255,7 +255,7 @@ What a leaked capability gives: read access to that one version, for at most 2 h
 ### 8.3 Content response headers
 
 ```
-Content-Security-Policy: sandbox allow-scripts allow-forms allow-popups allow-downloads;
+Content-Security-Policy: sandbox allow-scripts allow-popups allow-downloads;
   default-src 'self' <base-origin> data: blob: 'unsafe-inline' 'unsafe-eval' <allowed-hosts>;
   connect-src 'self' <base-origin> <allowed-hosts>;
   form-action 'none'; base-uri 'self'; frame-ancestors <base-origin>
@@ -263,11 +263,13 @@ X-Content-Type-Options: nosniff
 Referrer-Policy: no-referrer
 Cross-Origin-Resource-Policy: same-origin
 Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=()
-Cache-Control: private, max-age=7200
+Cache-Control: private, no-store (HTML) / private, max-age=3600, immutable (assets)
 ```
 
 - `sandbox` without `allow-same-origin` puts the document in an opaque origin. Its script runs, so Plotly and htmlwidgets work, but it can't read cookies or storage and can't make credentialed calls to the app. The header applies even when someone opens a capability URL directly, outside the iframe.
 - `allow-same-origin` isn't configurable and won't be. That one token is the security property.
+- `allow-forms` is left out and `form-action 'none'` is set, so report content can't post data anywhere. Form controls driven by script still work.
+- `e2e/sandbox-probe.js` publishes a probe report and checks all of this in Chromium.
 - By default report content can't load from or send to any third-party host. That stops exfiltration, and it stops a CDN learning who reads what. Orgs whose reports load libraries from a CDN list those hosts in `PUBLICSERVE_CONTENT_ALLOWED_HOSTS`. Self-contained output (`embed-resources: true`) needs nothing.
 - Content-Type comes from an extension allowlist (html, css, js, mjs, json, csv, svg, png, jpg, gif, webp, woff, woff2, ttf, wasm, map, txt, pdf, mp4, webm). Anything else is `application/octet-stream` with `Content-Disposition: attachment`.
 

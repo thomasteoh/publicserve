@@ -1,0 +1,343 @@
+//! Publish API and publish tokens. PRD section 7.3.
+//!
+//! Tokens are `ps_<prefix>_<secret>`. The secret is stored as an HMAC under a key
+//! derived from the master key. Tokens publish into one space and never read.
+
+use std::time::Duration;
+
+use axum::Form;
+use axum::Json;
+use axum::Router;
+use axum::body::Body;
+use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Redirect, Response};
+use axum::routing::{get, post};
+use maud::{Markup, html};
+use serde::Deserialize;
+use serde_json::json;
+
+use crate::audit::{self, Actor, Event};
+use crate::auth::CurrentUser;
+use crate::content::ingest::{Kind, MAX_UPLOAD_BYTES};
+use crate::content::publish::{self, Target, Upload};
+use crate::crypto::{ct_eq, random_alnum};
+use crate::db::{new_id, now};
+use crate::error::{AppError, AppResult, bad};
+use crate::net::Client;
+use crate::perm::org_ctx;
+use crate::state::AppState;
+use crate::web::upload::read_body;
+use crate::web::{CsrfForm, ui};
+
+pub const MAX_TOKEN_DAYS: i64 = 365;
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/api/v1/reports/{slug}/versions",
+            post(api_publish).layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES as usize + 1024 * 1024)),
+        )
+        .route("/o/{org}/tokens", get(tokens_page).post(create_token))
+        .route("/o/{org}/tokens/{id}/revoke", post(revoke_token))
+}
+
+// --- API ---------------------------------------------------------------------
+
+struct ApiError(StatusCode, String);
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({"error": self.1}))).into_response()
+    }
+}
+
+impl From<AppError> for ApiError {
+    fn from(e: AppError) -> Self {
+        match e {
+            AppError::NotFound => ApiError(StatusCode::NOT_FOUND, "not found".into()),
+            AppError::BadRequest(m) => ApiError(StatusCode::BAD_REQUEST, m),
+            AppError::TooManyRequests => ApiError(StatusCode::TOO_MANY_REQUESTS, "too many requests".into()),
+            AppError::Internal(e) => {
+                let id = new_id();
+                tracing::error!(error = ?e, error_id = %id, "api internal error");
+                ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("internal error, reference {id}"))
+            }
+        }
+    }
+}
+
+fn unauthorised() -> ApiError {
+    ApiError(StatusCode::UNAUTHORIZED, "missing, invalid, expired or revoked token".into())
+}
+
+struct TokenCtx {
+    id: String,
+    name: String,
+    org_id: String,
+    space_id: String,
+}
+
+async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<TokenCtx, ApiError> {
+    let raw = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .ok_or_else(unauthorised)?;
+    let rest = raw.strip_prefix("ps_").ok_or_else(unauthorised)?;
+    let (prefix, secret) = rest.split_once('_').ok_or_else(unauthorised)?;
+    let row: Option<(String, String, String, String, Vec<u8>)> = sqlx::query_as(
+        "SELECT t.id, t.name, t.org_id, t.space_id, t.secret_mac FROM api_tokens t JOIN orgs o ON o.id = t.org_id \
+         WHERE t.prefix = ? AND t.revoked_at IS NULL AND t.expires_at > ? AND o.status = 'active'",
+    )
+    .bind(prefix)
+    .bind(now())
+    .fetch_optional(&state.db.r)
+    .await
+    .map_err(|e| ApiError::from(AppError::from(e)))?;
+    let (id, name, org_id, space_id, mac) = row.ok_or_else(unauthorised)?;
+    if !ct_eq(&mac, &state.keys.token_mac(secret)) {
+        return Err(unauthorised());
+    }
+    Ok(TokenCtx { id, name, org_id, space_id })
+}
+
+fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name).and_then(|v| v.to_str().ok()).map(str::trim).filter(|s| !s.is_empty())
+}
+
+async fn api_publish(
+    State(state): State<AppState>,
+    client: Client,
+    Path(slug): Path<String>,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<Response, ApiError> {
+    let token = authenticate(&state, &headers).await?;
+    if !state.limiter.allow(&format!("api:{}", token.id), 60, Duration::from_secs(60)) {
+        return Err(AppError::TooManyRequests.into());
+    }
+    let kind = match header_str(&headers, "content-type").map(|c| c.split(';').next().unwrap_or("").trim()) {
+        Some("text/html") => Kind::Html,
+        Some("application/zip") => Kind::Zip,
+        _ => {
+            return Err(ApiError(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "Content-Type must be text/html or application/zip".into(),
+            ));
+        }
+    };
+    let file = read_body(&state, body).await?;
+    let actor = Actor {
+        kind: "token",
+        id: Some(token.id.clone()),
+        label: Some(token.name.clone()),
+        ip: client.audit_ip.clone(),
+        user_agent: client.user_agent.clone(),
+    };
+    let promote = matches!(header_str(&headers, "x-publicserve-promote"), Some("true" | "1" | "yes"));
+    let p = publish::publish(
+        &state,
+        &actor,
+        Target {
+            org_id: &token.org_id,
+            space_id: &token.space_id,
+            slug: &slug,
+            title: header_str(&headers, "x-publicserve-title"),
+        },
+        Upload {
+            file,
+            kind,
+            filename: None,
+            entrypoint: header_str(&headers, "x-publicserve-entrypoint").map(str::to_string),
+            promote,
+        },
+    )
+    .await?;
+    sqlx::query("UPDATE api_tokens SET last_used_at = ? WHERE id = ?")
+        .bind(now())
+        .bind(&token.id)
+        .execute(&state.db.w)
+        .await
+        .map_err(|e| ApiError::from(AppError::from(e)))?;
+    Ok((StatusCode::CREATED, Json(p)).into_response())
+}
+
+// --- Token management --------------------------------------------------------
+
+async fn tokens_page(State(state): State<AppState>, user: CurrentUser, Path(org): Path<String>) -> AppResult<Markup> {
+    let o = org_ctx(&state.db.r, &user.id, &org).await?;
+    o.require_admin()?;
+    render_tokens(&state, &user, &o, None).await
+}
+
+async fn render_tokens(
+    state: &AppState,
+    user: &CurrentUser,
+    o: &crate::perm::OrgCtx,
+    fresh: Option<(String, String)>,
+) -> AppResult<Markup> {
+    let tokens: Vec<(String, String, String, String, i64, i64, Option<i64>, Option<i64>)> = sqlx::query_as(
+        "SELECT t.id, t.name, t.prefix, s.name, t.created_at, t.expires_at, t.last_used_at, t.revoked_at \
+         FROM api_tokens t JOIN spaces s ON s.id = t.space_id WHERE t.org_id = ? ORDER BY t.created_at DESC",
+    )
+    .bind(&o.id)
+    .fetch_all(&state.db.r)
+    .await?;
+    let spaces: Vec<(String, String)> = sqlx::query_as("SELECT id, name FROM spaces WHERE org_id = ? ORDER BY name")
+        .bind(&o.id)
+        .fetch_all(&state.db.r)
+        .await?;
+    let t = now();
+    let api = state.cfg.url("/api/v1/reports/<slug>/versions");
+
+    Ok(ui::page(
+        "Publish tokens",
+        Some(user),
+        html! {
+            div.crumbs { a href={ "/o/" (o.slug) } { (o.name) } " / tokens" }
+            h1 { "Publish tokens" }
+            @if let Some((name, raw)) = &fresh {
+                div.notice {
+                    p { "Token " strong { (name) } " created. Copy it now; it won't be shown again." }
+                    pre { (raw) }
+                    p { "Publish from CI:" }
+                    pre { "curl -fsS -X POST " (api.replace("<slug>", "my-report")) " \\\n  -H 'Authorization: Bearer " (raw) "' \\\n  -H 'Content-Type: text/html' \\\n  -H 'X-PublicServe-Title: My report' \\\n  -H 'X-PublicServe-Promote: true' \\\n  --data-binary @report.html" }
+                }
+            }
+            p.muted { "Tokens publish into one space and can't read anything. Each one expires." }
+            @if !tokens.is_empty() {
+                table {
+                    tr { th { "Name" } th { "Prefix" } th { "Space" } th { "Expires" } th { "Last used" } th { "" } }
+                    @for (id, name, prefix, space, _created, expires, last, revoked) in &tokens {
+                        tr {
+                            td { (name) }
+                            td { code { "ps_" (prefix) "_…" } }
+                            td { (space) }
+                            td { (ui::fmt_time(*expires)) }
+                            td { (last.map(ui::fmt_time).unwrap_or_else(|| "never".into())) }
+                            td.actions {
+                                @if revoked.is_some() { span.badge { "revoked" } }
+                                @else if *expires <= t { span.badge { "expired" } }
+                                @else {
+                                    form method="post" action={ "/o/" (o.slug) "/tokens/" (id) "/revoke" } {
+                                        (ui::csrf(user))
+                                        button.danger type="submit" { "Revoke" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            @if spaces.is_empty() {
+                p { "Create a space first." }
+            } @else {
+                div.card {
+                    h2 { "New token" }
+                    form.inline method="post" action={ "/o/" (o.slug) "/tokens" } {
+                        (ui::csrf(user))
+                        label { "Name" input type="text" name="name" required maxlength="80" placeholder="github-actions"; }
+                        label { "Space" select name="space_id" { @for (id, name) in &spaces { option value=(id) { (name) } } } }
+                        label { "Days valid" input type="number" name="days" value="90" min="1" max=(MAX_TOKEN_DAYS); }
+                        button type="submit" { "Create" }
+                    }
+                }
+            }
+        },
+    ))
+}
+
+#[derive(Deserialize)]
+struct NewToken {
+    #[serde(rename = "_csrf")]
+    csrf: String,
+    name: String,
+    space_id: String,
+    days: i64,
+}
+
+async fn create_token(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    client: Client,
+    Path(org): Path<String>,
+    Form(f): Form<NewToken>,
+) -> AppResult<Markup> {
+    let o = org_ctx(&state.db.r, &user.id, &org).await?;
+    o.require_admin()?;
+    user.check_csrf(&f.csrf)?;
+    let name = f.name.trim();
+    if name.is_empty() || name.chars().count() > 80 {
+        return Err(bad("Name the token, up to 80 characters."));
+    }
+    if !(1..=MAX_TOKEN_DAYS).contains(&f.days) {
+        return Err(bad(format!("Tokens last between 1 and {MAX_TOKEN_DAYS} days.")));
+    }
+    let space_ok: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM spaces WHERE id = ? AND org_id = ?)")
+        .bind(&f.space_id)
+        .bind(&o.id)
+        .fetch_one(&state.db.r)
+        .await?;
+    if !space_ok {
+        return Err(AppError::NotFound);
+    }
+    let prefix = random_alnum(8);
+    let secret = random_alnum(32);
+    let id = new_id();
+    let t = now();
+    let mut tx = state.db.w.begin().await?;
+    sqlx::query(
+        "INSERT INTO api_tokens (id, org_id, space_id, name, prefix, secret_mac, created_by, created_at, expires_at) \
+         VALUES (?,?,?,?,?,?,?,?,?)",
+    )
+    .bind(&id)
+    .bind(&o.id)
+    .bind(&f.space_id)
+    .bind(name)
+    .bind(&prefix)
+    .bind(state.keys.token_mac(&secret))
+    .bind(&user.id)
+    .bind(t)
+    .bind(t + f.days * 86400)
+    .execute(&mut *tx)
+    .await?;
+    audit::append(
+        &mut tx,
+        &state.keys,
+        &user.actor(&client),
+        Event::ok(&o.id, "token.created")
+            .target("token", &id)
+            .detail(json!({"name": name, "space": f.space_id, "days": f.days, "prefix": prefix})),
+    )
+    .await?;
+    tx.commit().await?;
+    render_tokens(&state, &user, &o, Some((name.to_string(), format!("ps_{prefix}_{secret}")))).await
+}
+
+async fn revoke_token(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    client: Client,
+    Path((org, id)): Path<(String, String)>,
+    Form(f): Form<CsrfForm>,
+) -> AppResult<Response> {
+    let o = org_ctx(&state.db.r, &user.id, &org).await?;
+    o.require_admin()?;
+    user.check_csrf(&f.csrf)?;
+    let mut tx = state.db.w.begin().await?;
+    let n = sqlx::query("UPDATE api_tokens SET revoked_at = ? WHERE id = ? AND org_id = ? AND revoked_at IS NULL")
+        .bind(now())
+        .bind(&id)
+        .bind(&o.id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    if n == 0 {
+        return Err(AppError::NotFound);
+    }
+    audit::append(&mut tx, &state.keys, &user.actor(&client), Event::ok(&o.id, "token.revoked").target("token", &id))
+        .await?;
+    tx.commit().await?;
+    Ok(Redirect::to(&format!("/o/{}/tokens", o.slug)).into_response())
+}

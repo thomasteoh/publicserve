@@ -30,7 +30,6 @@ subtle = "2"
 thiserror = "2"
 time = "0.3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "net", "fs", "io-util", "sync", "time"] }
-tokio-util = { version = "0.7", features = ["io"] }
 tower = "0.5"
 tower-http = { version = "0.6", features = ["trace", "limit", "request-id", "util"] }
 tracing = "0.1"

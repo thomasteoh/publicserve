@@ -1,10 +1,14 @@
 //! HTTP routing and cross-cutting middleware.
 
+pub mod api;
 pub mod home;
 pub mod login;
 pub mod org;
 pub mod platform;
+pub mod serve;
+pub mod space;
 pub mod ui;
+pub mod upload;
 
 use axum::Router;
 use axum::body::Body;
@@ -33,6 +37,9 @@ pub fn router(state: AppState) -> Router {
         .route("/account/sessions/{id}/revoke", post(home::revoke_session))
         .merge(platform::routes())
         .merge(org::routes())
+        .merge(space::routes())
+        .merge(serve::routes())
+        .merge(api::routes())
         .layer(DefaultBodyLimit::max(64 * 1024))
         .layer(middleware::from_fn_with_state(state.clone(), origin_check))
         .layer(middleware::from_fn_with_state(state.clone(), security_headers))
