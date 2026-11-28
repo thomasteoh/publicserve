@@ -88,22 +88,22 @@ pub fn audit_table(rows: &[Row], base: &str) -> Markup {
         @if rows.is_empty() {
             p.muted { "No events." }
         } @else {
-            table {
+            div.scroll { table.audit {
                 tr { th { "Time" } th { "Actor" } th { "Action" } th { "Outcome" } th { "Target" } th { "Detail" } th { "IP" } }
                 @for r in rows {
                     tr {
-                        td { (fmt_time_ms(r.ts_ms)) }
+                        td.nowrap { (fmt_time_ms(r.ts_ms)) }
                         td { (r.actor_label.as_deref().or(r.actor_id.as_deref()).unwrap_or(&r.actor_type)) }
                         td { code { (r.action) } }
                         td {
                             @if r.outcome == "ok" { span.badge.ok { "ok" } } @else { span.badge.warn { (r.outcome) } }
                         }
-                        td { @if let (Some(t), Some(id)) = (&r.target_type, &r.target_id) { (t) " " code { (id) } } }
-                        td { @if r.detail != "{}" { code { (r.detail) } } }
-                        td { (r.ip.as_deref().unwrap_or("")) }
+                        td { @if let (Some(t), Some(id)) = (&r.target_type, &r.target_id) { (t) br; code.id { (id) } } }
+                        td.detail { @if r.detail != "{}" { code { (r.detail) } } }
+                        td.nowrap { (r.ip.as_deref().unwrap_or("")) }
                     }
                 }
-            }
+            } }
             @if let Some(last) = rows.last() {
                 p { a href={ (base) "?before=" (last.seq) } { "Older events" } }
             }

@@ -50,3 +50,9 @@ pre { background: #eef0f4; padding: .75rem; border-radius: 6px; overflow-x: auto
 .viewer-bar form { margin: 0; }
 iframe.report { display: block; width: 100%; height: calc(100vh - 6.5rem); border: 0; background: #fff; }
 details summary { cursor: pointer; }
+.scroll { overflow-x: auto; border-radius: 8px; }
+td.nowrap { white-space: nowrap; }
+table.audit td.detail { max-width: 26rem; }
+table.audit td.detail code, table.audit code.id { word-break: break-all; font-size: .8rem; }
+.card > h2:first-child { margin-top: 0; }
+table + .card, .scroll + p, table + div.card { margin-top: 1rem; }
