@@ -28,7 +28,7 @@ PublicServe stores those reports, controls who reads them and records every read
 | Audit categories, fire-and-log on every access | v1 | Hash-chained audit log written in the same transaction as the action (section 9) |
 | Hashed API keys with a visible prefix, timing-safe compare | v1 | Space-bound publish tokens with mandatory expiry (section 7.3) |
 | Pluggable storage backends | v1 | Content store trait. Local disk now, S3/Azure later (section 8) |
-| Crawl customer storage for HTML | v1, v2 plan | Pull sources that import into PublicServe's own store, phase 5 (section 7.4) |
+| Crawl customer storage for HTML | v1, v2 plan | Pull sources that import into PublicServe's own store, phase 6 (section 7.4) |
 | Opaque-origin sandbox for untrusted HTML | Governed Reports | Same model, plus capability URLs so multi-file reports work (section 8.3) |
 | Immutable versions, commit by status flip | Governed Reports | Same, with SQLite transactions doing the hard part |
 | 404 for both "missing" and "not allowed" | Governed Reports | Same |
@@ -222,7 +222,7 @@ Tokens:
 - Publish only. A token can never read content. A stolen CI token can push a report; it can't read the estate.
 - Shown once. Listed with prefix, creator, expiry and last use. Revocation takes effect on the next request.
 
-### 7.4 Pull sources (phase 5)
+### 7.4 Pull sources (phase 6)
 
 The crawl idea from v1, done so it doesn't punch holes in the security model. An org admin registers an S3 or Azure Blob prefix with read-only credentials, encrypted at rest under a key derived from the org's key. A sync, manual or scheduled, lists the prefix, maps folders or files to reports by a manifest or a naming rule, and imports changed items through the same pipeline as 7.1. PublicServe still serves from its own store. The customer's bucket is an input, never the serving path.
 
@@ -275,7 +275,7 @@ Cache-Control: private, no-store (HTML) / private, max-age=3600, immutable (asse
 
 Reads of HTML documents write `content.view` audit events. Subresources don't, so a self-contained report produces one row per open.
 
-### 8.4 Separate content origin (phase 3)
+### 8.4 Separate content origin (phase 5)
 
 An optional `PUBLICSERVE_CONTENT_URL` on a different registrable domain serves `/c/...`. Capabilities already work across origins, so this needs no new auth. It's defence in depth: a browser bug in sandbox handling would then land on a domain with no app cookies at all.
 
@@ -299,11 +299,11 @@ mac = HMAC-SHA256(audit_key, prev_mac || canonical_json(event))
 
 `prev_mac` is the previous event's MAC in the same chain. SQLite serialises writers, so there's no chain-head contention to engineer around.
 
-SQLite triggers abort any `UPDATE` or `DELETE` on the audit table. Retention (phase 6) will drop whole days through a dedicated path that writes a signed checkpoint first, so verification restarts cleanly from it.
+SQLite triggers abort any `UPDATE` or `DELETE` on the audit table. Retention (phase 7) will drop whole days through a dedicated path that writes a signed checkpoint first, so verification restarts cleanly from it.
 
 `publicserve audit verify` walks every chain and reports the first break. The org audit page exports JSON Lines with MACs included; `publicserve audit verify --file export.jsonl --key-file ...` checks an export offline.
 
-What it proves: nobody edited or removed events without the audit key. What it doesn't: someone holding both the database and the master key can rewrite history and re-chain it. Phase 6 adds a daily digest emailed to org admins, so a rewrite has to beat a copy the attacker doesn't control.
+What it proves: nobody edited or removed events without the audit key. What it doesn't: someone holding both the database and the master key can rewrite history and re-chain it. Phase 7 adds a daily digest emailed to org admins, so a rewrite has to beat a copy the attacker doesn't control.
 
 ### 9.3 Access to the log
 
@@ -328,7 +328,7 @@ Content encryption:
 - Each file is encrypted in 64 KiB chunks with AES-256-GCM. The nonce is a random 7-byte prefix plus a 4-byte chunk counter plus a last-chunk flag. The associated data binds each file to its storage key, so swapping two files on disk fails decryption.
 - Deleting an org deletes its wrapped key. The content becomes unreadable at once, whatever happens to backups.
 
-Rotation: set the new key in `PUBLICSERVE_MASTER_KEY` and the old one in `PUBLICSERVE_MASTER_KEY_PREVIOUS`, then run `publicserve rotate-keys`. It rewraps org data keys and rewrites token MACs. Audit events record the key version they were signed with, so old chains still verify. Phase 6.
+Rotation: set the new key in `PUBLICSERVE_MASTER_KEY` and the old one in `PUBLICSERVE_MASTER_KEY_PREVIOUS`, then run `publicserve rotate-keys`. It rewraps org data keys and rewrites token MACs. Audit events record the key version they were signed with, so old chains still verify. Phase 7.
 
 ## 11. Privacy
 
@@ -336,8 +336,8 @@ Rotation: set the new key in `PUBLICSERVE_MASTER_KEY` and the old one in `PUBLIC
 - **No third-party calls** except the SMTP server you configure. No telemetry, no update checks, no fonts or scripts from CDNs in the app UI.
 - **Readers aren't exposed to third parties.** The content CSP blocks third-party loads by default (section 8.3).
 - **Separation of duties.** The operator can't read content on disk (encryption), the platform admin can't read it through the app (section 5), and auditors can't read content at all.
-- **Erasure.** Deleting a user removes their email and name and replaces their id in audit events with a stable pseudonym. Deleting an org crypto-shreds its content. Phase 6.
-- **Data subject export.** A user can download everything held about them as JSON. Phase 6.
+- **Erasure.** Deleting a user removes their email, name and memberships. Audit events stay until retention removes them, because the log can't be edited without breaking its chain; see D4 in `docs/build-plan.md`. Deleting an org crypto-shreds its content. Phase 7.
+- **Data subject export.** A user can download everything held about them as JSON. Phase 7.
 
 ## 12. Operations
 
@@ -365,10 +365,13 @@ Rotation: set the new key in `PUBLICSERVE_MASTER_KEY` and the old one in `PUBLIC
 | 0 | Repo, config, SQLite and migrations, `/healthz`, Dockerfile, CI, GHCR release | Image builds in Actions and answers `/healthz` |
 | 1 | Magic links, sessions, CSRF, bootstrap platform admin, orgs, org admins, org members and roles, audit chain and verify | Platform admin creates an org, invites an admin, the admin invites a member. All of it in the audit log and verifiable |
 | 2 | Spaces and members, reports and versions, browser upload, publish API and tokens, encrypted content store, viewer with capability URLs and sandbox CSP | A Quarto report published from CI renders in the viewer, with its JS working and no access to the session |
-| 3 | Separate content origin, S3 and Azure Blob content stores, range requests | |
-| 4 | Sharing: invited external readers per report, expiring share links | |
-| 5 | Pull sources from S3 and Azure prefixes, scheduled syncs | |
-| 6 | Retention with checkpoints, daily audit digest, key rotation, user erasure and export, org deletion | |
+| 3 | Background jobs, management gaps (rename, withdraw, move), range requests, CORS for capability content, GitHub Action, docs, `v0.1.0` | Housekeeping and audit verification run on schedule; `v0.1.0` published |
+| 4 | Sharing and notifications: org sharing policy, per-report grants including external readers, expiring share links with passcodes and view caps, subscriptions | An external reviewer reads one report; a capped link stops after its views; both audited and revocable at once |
+| 5 | Separate content domain, S3 and Azure Blob content stores | Content served from its own domain and from S3; disk-to-S3 migration is lossless |
+| 6 | Pull sources from S3 and Azure prefixes, scheduled syncs | An unchanged rerun creates no versions; credentials never shown |
+| 7 | Retention with checkpoints, daily audit digest, key rotation, version retention, org deletion, user export and erasure, access explorer | Retention purges and the chain still verifies; rotation breaks nothing |
+
+`docs/build-plan.md` has the design for phases 3 to 7.
 
 ## 15. Open decisions
 
