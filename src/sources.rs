@@ -274,9 +274,7 @@ pub fn parse_manifest(text: &str) -> HashMap<String, String> {
 // --- Credentials ----------------------------------------------------------------
 
 async fn org_dek(state: &AppState, org_id: &str) -> anyhow::Result<[u8; 32]> {
-    let wrapped: Vec<u8> =
-        sqlx::query_scalar("SELECT dek_wrapped FROM orgs WHERE id = ?").bind(org_id).fetch_one(&state.db.r).await?;
-    state.keys.unwrap_dek(org_id, &wrapped)
+    state.org_dek(org_id).await
 }
 
 pub async fn seal_credentials(

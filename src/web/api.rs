@@ -88,8 +88,8 @@ async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<TokenCtx,
         .ok_or_else(unauthorised)?;
     let rest = raw.strip_prefix("ps_").ok_or_else(unauthorised)?;
     let (prefix, secret) = rest.split_once('_').ok_or_else(unauthorised)?;
-    let row: Option<(String, String, String, String, Vec<u8>, String)> = sqlx::query_as(
-        "SELECT t.id, t.name, t.org_id, t.space_id, t.secret_mac, t.scope FROM api_tokens t JOIN orgs o ON o.id = t.org_id \
+    let row: Option<(String, String, String, String, Vec<u8>, String, i64)> = sqlx::query_as(
+        "SELECT t.id, t.name, t.org_id, t.space_id, t.secret_mac, t.scope, t.key_version FROM api_tokens t JOIN orgs o ON o.id = t.org_id \
          WHERE t.prefix = ? AND t.revoked_at IS NULL AND t.expires_at > ? AND o.status = 'active'",
     )
     .bind(prefix)
@@ -97,8 +97,9 @@ async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<TokenCtx,
     .fetch_optional(&state.db.r)
     .await
     .map_err(|e| ApiError::from(AppError::from(e)))?;
-    let (id, name, org_id, space_id, mac, scope) = row.ok_or_else(unauthorised)?;
-    if !ct_eq(&mac, &state.keys.token_mac(secret)) {
+    let (id, name, org_id, space_id, mac, scope, version) = row.ok_or_else(unauthorised)?;
+    let expected = state.keys.token_mac_for(version, secret).ok_or_else(unauthorised)?;
+    if !ct_eq(&mac, &expected) {
         return Err(unauthorised());
     }
     Ok(TokenCtx { id, name, org_id, space_id, scope })
@@ -310,8 +311,8 @@ async fn create_token(
     let t = now();
     let mut tx = state.db.w.begin().await?;
     sqlx::query(
-        "INSERT INTO api_tokens (id, org_id, space_id, name, prefix, secret_mac, created_by, created_at, expires_at, scope) \
-         VALUES (?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO api_tokens (id, org_id, space_id, name, prefix, secret_mac, created_by, created_at, expires_at, scope, key_version) \
+         VALUES (?,?,?,?,?,?,?,?,?,?,?)",
     )
     .bind(&id)
     .bind(&o.id)
@@ -323,6 +324,7 @@ async fn create_token(
     .bind(t)
     .bind(t + f.days * 86400)
     .bind(scope)
+    .bind(state.keys.version)
     .execute(&mut *tx)
     .await?;
     audit::append(

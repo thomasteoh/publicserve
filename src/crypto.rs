@@ -14,11 +14,11 @@ use subtle::ConstantTimeEq;
 
 type HmacSha256 = Hmac<Sha256>;
 
-pub const KEY_VERSION: i64 = 1;
-
-/// Keys derived from the master key with HKDF-SHA256.
+/// Keys derived from one master key with HKDF-SHA256. `version` numbers the
+/// master key: it increments each time the operator rotates it.
 #[derive(Clone)]
 pub struct Keys {
+    pub version: i64,
     kek: [u8; 32],
     token: [u8; 32],
     cap: [u8; 32],
@@ -33,8 +33,9 @@ fn derive(master: &[u8; 32], label: &str) -> [u8; 32] {
 }
 
 impl Keys {
-    pub fn new(master: &[u8; 32]) -> Self {
+    pub fn new(master: &[u8; 32], version: i64) -> Self {
         Keys {
+            version,
             kek: derive(master, "publicserve/kek/v1"),
             token: derive(master, "publicserve/token/v1"),
             cap: derive(master, "publicserve/cap/v1"),
@@ -126,6 +127,98 @@ pub fn open_blob(dek: &[u8; 32], aad: &str, sealed: &[u8]) -> anyhow::Result<Vec
     cipher
         .decrypt(Nonce::from_slice(&sealed[..12]), Payload { msg: &sealed[12..], aad: aad.as_bytes() })
         .map_err(|_| anyhow!("sealed value failed to open"))
+}
+
+/// Audit and token keys from an earlier master key version.
+#[derive(Clone)]
+pub struct RetiredKeys {
+    audit: [u8; 32],
+    token: [u8; 32],
+}
+
+/// The current keys plus the audit and token keys of every earlier version, so
+/// anything signed under an old master key still verifies after rotation. Org
+/// data keys are all rewrapped during rotation, so only the current KEK exists.
+/// Derefs to the current keys, which sign and wrap everything new.
+#[derive(Clone)]
+pub struct KeyRing {
+    pub current: Keys,
+    retired: std::collections::HashMap<i64, RetiredKeys>,
+}
+
+fn mac_with(key: &[u8; 32], parts: &[&[u8]]) -> Vec<u8> {
+    let mut m = <HmacSha256 as Mac>::new_from_slice(key).expect("any key length");
+    for p in parts {
+        m.update(p);
+    }
+    m.finalize().into_bytes().to_vec()
+}
+
+impl Keys {
+    pub fn retire(&self) -> RetiredKeys {
+        RetiredKeys { audit: self.audit, token: self.token }
+    }
+
+    /// Wraps a retired version's keys under this version's KEK.
+    pub fn wrap_retired(&self, version: i64, r: &RetiredKeys) -> (Vec<u8>, Vec<u8>) {
+        (
+            self.wrap(&format!("retired:audit:{version}"), &r.audit),
+            self.wrap(&format!("retired:token:{version}"), &r.token),
+        )
+    }
+
+    pub fn unwrap_retired(&self, version: i64, audit: &[u8], token: &[u8]) -> anyhow::Result<RetiredKeys> {
+        Ok(RetiredKeys {
+            audit: self.unwrap_dek(&format!("retired:audit:{version}"), audit)?,
+            token: self.unwrap_dek(&format!("retired:token:{version}"), token)?,
+        })
+    }
+
+    /// Rewraps an org data key from another key version into this one.
+    pub fn rewrap_dek(&self, from: &Keys, org_id: &str, wrapped: &[u8]) -> anyhow::Result<Vec<u8>> {
+        let dek = from.unwrap_dek(org_id, wrapped)?;
+        Ok(self.wrap(org_id, &dek))
+    }
+}
+
+impl KeyRing {
+    /// `retired` holds (version, wrapped audit key, wrapped token key) rows.
+    pub fn load(current: &[u8; 32], version: i64, retired: &[(i64, Vec<u8>, Vec<u8>)]) -> anyhow::Result<Self> {
+        let current = Keys::new(current, version);
+        let mut map = std::collections::HashMap::new();
+        for (v, a, t) in retired {
+            let r = current.unwrap_retired(*v, a, t).map_err(|_| {
+                anyhow!("retired key {v} won't unwrap. Is PUBLICSERVE_MASTER_KEY the current master key?")
+            })?;
+            map.insert(*v, r);
+        }
+        Ok(KeyRing { current, retired: map })
+    }
+
+    pub fn only(current: Keys) -> Self {
+        KeyRing { current, retired: Default::default() }
+    }
+
+    pub fn audit_mac_for(&self, version: i64, prev: &[u8], body: &[u8]) -> Option<Vec<u8>> {
+        if version == self.current.version {
+            return Some(self.current.audit_mac(prev, body));
+        }
+        self.retired.get(&version).map(|r| mac_with(&r.audit, &[prev, body]))
+    }
+
+    pub fn token_mac_for(&self, version: i64, secret: &str) -> Option<Vec<u8>> {
+        if version == self.current.version {
+            return Some(self.current.token_mac(secret));
+        }
+        self.retired.get(&version).map(|r| mac_with(&r.token, &[secret.as_bytes()]))
+    }
+}
+
+impl std::ops::Deref for KeyRing {
+    type Target = Keys;
+    fn deref(&self) -> &Keys {
+        &self.current
+    }
 }
 
 pub fn random_bytes<const N: usize>() -> [u8; N] {
@@ -248,11 +341,11 @@ mod tests {
 
     #[test]
     fn dek_round_trips_and_binds_to_org() {
-        let k = Keys::new(&[7u8; 32]);
+        let k = Keys::new(&[7u8; 32], 1);
         let w = k.new_wrapped_dek("org-a");
         assert!(k.unwrap_dek("org-a", &w).is_ok());
         assert!(k.unwrap_dek("org-b", &w).is_err());
-        assert!(Keys::new(&[8u8; 32]).unwrap_dek("org-a", &w).is_err());
+        assert!(Keys::new(&[8u8; 32], 1).unwrap_dek("org-a", &w).is_err());
     }
 
     #[test]
@@ -276,6 +369,22 @@ mod tests {
     }
 
     #[test]
+    fn retired_keys_keep_old_signatures_verifiable() {
+        let v1 = Keys::new(&[1u8; 32], 1);
+        let v2 = Keys::new(&[2u8; 32], 2);
+        let (a, t) = v2.wrap_retired(1, &v1.retire());
+        let ring = KeyRing::load(&[2u8; 32], 2, &[(1, a.clone(), t.clone())]).unwrap();
+        assert_eq!(ring.audit_mac_for(1, b"p", b"b").unwrap(), v1.audit_mac(b"p", b"b"));
+        assert_eq!(ring.token_mac_for(1, "s").unwrap(), v1.token_mac("s"));
+        assert_eq!(ring.token_mac_for(2, "s").unwrap(), v2.token_mac("s"));
+        assert!(ring.token_mac_for(3, "s").is_none());
+        assert!(KeyRing::load(&[9u8; 32], 2, &[(1, a, t)]).is_err(), "wrong master key is refused");
+        let w = v1.new_wrapped_dek("org");
+        let rw = v2.rewrap_dek(&v1, "org", &w).unwrap();
+        assert!(v2.unwrap_dek("org", &rw).is_ok());
+    }
+
+    #[test]
     fn blobs_bind_to_their_aad() {
         let dek = [4u8; 32];
         let sealed = seal_blob(&dek, "source:A", b"secret");
@@ -285,7 +394,7 @@ mod tests {
 
     #[test]
     fn capabilities_bind_user_version_and_expiry() {
-        let k = Keys::new(&[3u8; 32]);
+        let k = Keys::new(&[3u8; 32], 1);
         let cap = k.mint_cap("U1", "V1", 1000);
         assert_eq!(k.verify_cap(&cap, "V1", 999).as_deref(), Some("U1"));
         assert!(k.verify_cap(&cap, "V2", 999).is_none());

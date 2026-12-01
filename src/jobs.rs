@@ -16,6 +16,8 @@ pub const JOBS: &[Job] = &[
     Job { name: "audit-verify", every_secs: 86400 },
     Job { name: "notify", every_secs: 60 },
     Job { name: "sources", every_secs: 60 },
+    Job { name: "retention", every_secs: 86400 },
+    Job { name: "digest", every_secs: 86400 },
 ];
 
 const LOGIN_TOKEN_KEEP_SECS: i64 = 86400;
@@ -55,6 +57,8 @@ pub async fn run(state: &AppState, name: &str) -> anyhow::Result<()> {
         "audit-verify" => audit_verify(state).await,
         "notify" => crate::web::notify::drain(state).await,
         "sources" => crate::sources::run_due(state).await,
+        "retention" => crate::governance::retention_job(state).await,
+        "digest" => crate::governance::digest(state).await,
         _ => unreachable!(),
     };
     let (ok, error) = match &result {

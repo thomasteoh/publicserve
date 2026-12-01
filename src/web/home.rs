@@ -107,6 +107,20 @@ pub async fn account(State(state): State<AppState>, user: CurrentUser) -> AppRes
                     button.secondary type="submit" { "Save" }
                 }
             }
+            h2 { "Your data" }
+            div.card {
+                p { a href="/account/export.json" { "Download everything PublicServe holds about you" } " as JSON: your account, memberships, shares, sessions and the activity recorded against you." }
+                details {
+                    summary { "Delete my account" }
+                    form.stack method="post" action="/account/delete" {
+                        (ui::csrf(&user))
+                        p.muted { "This removes your email, name, memberships, shares and sessions, and signs you out everywhere. It can't be undone. Records of what you did stay in organisations' audit logs until their retention period removes them." }
+                        label for="confirm" { "Type your email address to confirm" }
+                        input #confirm type="email" name="confirm" required autocomplete="off";
+                        button.danger type="submit" { "Delete my account" }
+                    }
+                }
+            }
             h2 { "Active sessions" }
             table {
                 tr { th { "Started" } th { "Last seen" } th { "IP" } th { "Browser" } th { "" } }
@@ -201,4 +215,52 @@ pub async fn set_name(
     .await?;
     tx.commit().await?;
     Ok(Redirect::to("/account").into_response())
+}
+
+pub async fn export(State(state): State<AppState>, user: CurrentUser, client: Client) -> AppResult<Response> {
+    let data = crate::governance::export_user(&state, &user.id).await?;
+    let mut tx = state.db.w.begin().await?;
+    audit::append(
+        &mut tx,
+        &state.keys,
+        &user.actor(&client),
+        Event::ok(PLATFORM, "user.data_exported").target("user", &user.id),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok((
+        [
+            (axum::http::header::CONTENT_TYPE, "application/json".to_string()),
+            (axum::http::header::CONTENT_DISPOSITION, "attachment; filename=\"publicserve-my-data.json\"".to_string()),
+        ],
+        serde_json::to_string_pretty(&data).map_err(anyhow::Error::from)?,
+    )
+        .into_response())
+}
+
+#[derive(Deserialize)]
+pub struct DeleteForm {
+    #[serde(rename = "_csrf")]
+    csrf: String,
+    confirm: String,
+}
+
+pub async fn delete_account(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    client: Client,
+    jar: axum_extra::extract::cookie::CookieJar,
+    Form(f): Form<DeleteForm>,
+) -> AppResult<Response> {
+    user.check_csrf(&f.csrf)?;
+    if !f.confirm.trim().eq_ignore_ascii_case(&user.email) {
+        return Err(AppError::BadRequest("That isn't your email address, so nothing was deleted.".into()));
+    }
+    if let Some(why) = crate::governance::erasure_blocker(&state, &user.id).await? {
+        return Err(AppError::BadRequest(why));
+    }
+    crate::governance::erase_user(&state, &user.actor(&client), &user.id).await?;
+    let jar = jar.add(crate::auth::removal(&state, crate::auth::session_cookie_name(&state)));
+    Ok((jar, ui::message_page("Account deleted", "Your account details have been removed and you've been signed out."))
+        .into_response())
 }

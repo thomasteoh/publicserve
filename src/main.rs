@@ -10,7 +10,7 @@ use clap::{Parser, Subcommand};
 
 use publicserve::audit::{self, Row};
 use publicserve::config::{self, Config};
-use publicserve::crypto::{Keys, random_bytes};
+use publicserve::crypto::{KeyRing, Keys, random_bytes};
 use publicserve::mail::Mailer;
 use publicserve::state::AppState;
 use publicserve::{content, db, web};
@@ -43,6 +43,9 @@ enum Cmd {
         #[arg(long)]
         to: String,
     },
+    /// Move to a new master key. Set PUBLICSERVE_MASTER_KEY to the new key and
+    /// PUBLICSERVE_MASTER_KEY_PREVIOUS to the current one, with the server stopped.
+    RotateKeys,
 }
 
 #[tokio::main]
@@ -57,6 +60,7 @@ async fn main() -> anyhow::Result<()> {
         Cmd::AuditVerify { file } => audit_verify(file).await,
         Cmd::Backup { path } => backup(path).await,
         Cmd::StoreMigrate { to } => store_migrate(&to).await,
+        Cmd::RotateKeys => rotate_keys().await,
     }
 }
 
@@ -82,7 +86,7 @@ async fn serve() -> anyhow::Result<()> {
         }
     };
     let listen = cfg.listen;
-    let state = AppState::new(cfg, db, mailer).context("preparing content store")?;
+    let state = AppState::new(cfg, db, mailer).await.context("preparing keys and content store")?;
     tracing::info!(store = %state.store.location, content_origin = ?state.cfg.content_origin, "content");
     content::startup(&state).await.context("preparing content store")?;
 
@@ -121,16 +125,29 @@ fn healthcheck() -> anyhow::Result<()> {
     if buf.starts_with("HTTP/1.1 200") { Ok(()) } else { bail!("unhealthy: {}", buf.lines().next().unwrap_or("")) }
 }
 
-fn keys_from_env() -> anyhow::Result<Keys> {
-    let raw = std::env::var("PUBLICSERVE_MASTER_KEY")
+fn master_from_env(name: &str) -> anyhow::Result<Option<[u8; 32]>> {
+    let raw = std::env::var(name)
         .ok()
-        .or_else(|| std::env::var("PUBLICSERVE_MASTER_KEY_FILE").ok().and_then(|p| std::fs::read_to_string(p).ok()))
-        .context("PUBLICSERVE_MASTER_KEY (or _FILE) is required")?;
-    Ok(Keys::new(&config::parse_key("PUBLICSERVE_MASTER_KEY", &raw)?))
+        .or_else(|| std::env::var(format!("{name}_FILE")).ok().and_then(|p| std::fs::read_to_string(p).ok()));
+    raw.map(|r| config::parse_key(name, &r)).transpose()
+}
+
+fn data_dir() -> PathBuf {
+    std::env::var("PUBLICSERVE_DATA_DIR").unwrap_or_else(|_| "/data".into()).into()
+}
+
+/// The full key ring, using the database for the key version and retired keys.
+async fn ring_from_db(db: &db::Db) -> anyhow::Result<KeyRing> {
+    let master = master_from_env("PUBLICSERVE_MASTER_KEY")?.context("PUBLICSERVE_MASTER_KEY (or _FILE) is required")?;
+    let version: i64 = sqlx::query_scalar("SELECT key_version FROM instance WHERE id = 1").fetch_one(&db.r).await?;
+    let retired: Vec<(i64, Vec<u8>, Vec<u8>)> =
+        sqlx::query_as("SELECT version, audit_key_wrapped, token_key_wrapped FROM retired_keys")
+            .fetch_all(&db.r)
+            .await?;
+    KeyRing::load(&master, version, &retired)
 }
 
 async fn audit_verify(file: Option<PathBuf>) -> anyhow::Result<()> {
-    let keys = keys_from_env()?;
     let reports = match file {
         Some(path) => {
             let f = std::fs::File::open(&path).with_context(|| format!("opening {}", path.display()))?;
@@ -143,6 +160,18 @@ async fn audit_verify(file: Option<PathBuf>) -> anyhow::Result<()> {
                 let row: Row = serde_json::from_str(&line).with_context(|| format!("line {}", i + 1))?;
                 chains.entry(row.chain.clone()).or_default().push(row);
             }
+            // Retired keys live in the database. Without it, only events signed
+            // under the current master key can be checked.
+            let keys = match db::open(&data_dir()).await {
+                Ok(db) => ring_from_db(&db).await?,
+                Err(_) => {
+                    let master = master_from_env("PUBLICSERVE_MASTER_KEY")?
+                        .context("PUBLICSERVE_MASTER_KEY (or _FILE) is required")?;
+                    let newest = chains.values().flatten().map(|r| r.key_version).max().unwrap_or(1);
+                    eprintln!("no database at {}: checking with the current master key only", data_dir().display());
+                    KeyRing::only(Keys::new(&master, newest))
+                }
+            };
             chains
                 .iter_mut()
                 .map(|(chain, rows)| {
@@ -152,9 +181,8 @@ async fn audit_verify(file: Option<PathBuf>) -> anyhow::Result<()> {
                 .collect::<Vec<_>>()
         }
         None => {
-            let data_dir: PathBuf = std::env::var("PUBLICSERVE_DATA_DIR").unwrap_or_else(|_| "/data".into()).into();
-            let db = db::open(&data_dir).await?;
-            audit::verify_db(&db.r, &keys).await?
+            let db = db::open(&data_dir()).await?;
+            audit::verify_db(&db.r, &ring_from_db(&db).await?).await?
         }
     };
     let mut broken = false;
@@ -199,5 +227,21 @@ async fn store_migrate(to: &str) -> anyhow::Result<()> {
     let (files, bytes) = source.copy_to(&target).await?;
     println!("copied {files} files ({bytes} bytes), sizes verified");
     println!("now set PUBLICSERVE_STORE={to} and restart. The source is untouched; delete it once you're satisfied.");
+    Ok(())
+}
+
+async fn rotate_keys() -> anyhow::Result<()> {
+    let new_master = master_from_env("PUBLICSERVE_MASTER_KEY")?.context("set PUBLICSERVE_MASTER_KEY to the new key")?;
+    let old_master = master_from_env("PUBLICSERVE_MASTER_KEY_PREVIOUS")?
+        .context("set PUBLICSERVE_MASTER_KEY_PREVIOUS to the current key")?;
+    let db = db::open(&data_dir()).await?;
+    let (from, to, orgs) = publicserve::rotate::rotate(&db, &old_master, &new_master).await?;
+    println!("rotated from key version {from} to {to} and rewrapped {orgs} organisation keys.");
+    println!(
+        "start the server with the new PUBLICSERVE_MASTER_KEY. PUBLICSERVE_MASTER_KEY_PREVIOUS is no longer needed."
+    );
+    println!(
+        "tokens, share links and audit history made under earlier keys keep working. Open report tabs need a reload."
+    );
     Ok(())
 }

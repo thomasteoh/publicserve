@@ -13,7 +13,6 @@ use sqlx::SqliteConnection;
 
 use crate::audit::{self, Actor, Event, PLATFORM};
 use crate::auth::{self, CurrentUser};
-use crate::crypto::KEY_VERSION;
 use crate::db::{new_id, now};
 use crate::error::{AppError, AppResult, bad};
 use crate::net::Client;
@@ -27,6 +26,7 @@ pub fn routes() -> Router<AppState> {
         .route("/admin/orgs/{id}", get(org_detail))
         .route("/admin/orgs/{id}/rename", post(rename_org))
         .route("/admin/orgs/{id}/status", post(set_status))
+        .route("/admin/orgs/{id}/deletion", post(set_deletion))
         .route("/admin/orgs/{id}/admins", post(add_admin))
         .route("/admin/orgs/{id}/admins/{user_id}/remove", post(remove_admin))
         .route("/admin/platform-admins", post(add_platform_admin))
@@ -34,6 +34,7 @@ pub fn routes() -> Router<AppState> {
         .route("/admin/audit", get(audit_page))
         .route("/admin/users", get(find_user))
         .route("/admin/users/{user_id}/status", post(set_user_status))
+        .route("/admin/users/{user_id}/erase", post(erase_user))
         .route("/admin/jobs/{name}/run", post(run_job))
 }
 
@@ -192,6 +193,11 @@ async fn find_user(State(state): State<AppState>, user: CurrentUser, Query(q): Q
                                 button.danger type="submit" { "Disable" }
                             }
                         }
+                        form.inline method="post" action={ "/admin/users/" (id) "/erase" } {
+                            (ui::csrf(&user))
+                            span.muted { "Erasing removes their email, name, memberships and shares for good. Their past audit events stay until retention removes them." }
+                            button.danger type="submit" { "Erase" }
+                        }
                     }
                 },
             }
@@ -326,7 +332,7 @@ async fn create_org(
         .bind(&slug)
         .bind(name)
         .bind(state.keys.new_wrapped_dek(&org_id))
-        .bind(KEY_VERSION)
+        .bind(state.keys.version)
         .bind(now())
         .bind(&user.id)
         .execute(&mut *tx)
@@ -424,6 +430,8 @@ async fn org_detail(State(state): State<AppState>, user: CurrentUser, Path(id): 
         .await?;
     let spaces: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM spaces WHERE org_id = ?").bind(&id).fetch_one(&state.db.r).await?;
+    let delete_after: Option<i64> =
+        sqlx::query_scalar("SELECT delete_after FROM orgs WHERE id = ?").bind(&id).fetch_one(&state.db.r).await?;
 
     Ok(ui::page(
         &name,
@@ -462,6 +470,21 @@ async fn org_detail(State(state): State<AppState>, user: CurrentUser, Path(id): 
                     (ui::csrf(&user))
                     label { "Invite another admin" input type="email" name="email" required; }
                     button type="submit" { "Invite" }
+                }
+            }
+            h2 { "Deletion" }
+            div.card {
+                form.inline method="post" action={ "/admin/orgs/" (id) "/deletion" } {
+                    (ui::csrf(&user))
+                    @if let Some(at) = delete_after {
+                        span { "Scheduled for " strong { (ui::fmt_time(at)) } ". Its admins have been emailed and see a warning." }
+                        input type="hidden" name="action" value="cancel";
+                        button type="submit" { "Cancel deletion" }
+                    } @else {
+                        span.muted { "Deletes the organisation, its reports and its audit log after a 14-day grace period. Its admins are emailed and can export the audit log meanwhile." }
+                        input type="hidden" name="action" value="schedule";
+                        button.danger type="submit" { "Schedule deletion" }
+                    }
                 }
             }
             h2 { "Status" }
@@ -715,4 +738,103 @@ async fn audit_page(
             (ui::audit_table(&rows, &names, "/admin/audit"))
         },
     ))
+}
+
+#[derive(Deserialize)]
+struct DeletionForm {
+    #[serde(rename = "_csrf")]
+    csrf: String,
+    action: String,
+}
+
+async fn set_deletion(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    client: Client,
+    Path(id): Path<String>,
+    Form(f): Form<DeletionForm>,
+) -> AppResult<Response> {
+    user.require_platform_admin()?;
+    user.check_csrf(&f.csrf)?;
+    let (_, name, _) = load_org(&state, &id).await?;
+    let when = match f.action.as_str() {
+        "schedule" => Some(now() + crate::governance::DELETION_GRACE_DAYS * 86400),
+        "cancel" => None,
+        _ => return Err(bad("Unknown action.")),
+    };
+    let mut tx = state.db.w.begin().await?;
+    sqlx::query("UPDATE orgs SET delete_after = ? WHERE id = ?").bind(when).bind(&id).execute(&mut *tx).await?;
+    let actor = user.actor(&client);
+    let (p, o) = if when.is_some() {
+        ("platform.org_deletion_scheduled", "org.deletion_scheduled")
+    } else {
+        ("platform.org_deletion_cancelled", "org.deletion_cancelled")
+    };
+    audit::append(
+        &mut tx,
+        &state.keys,
+        &actor,
+        Event::ok(PLATFORM, p).target("org", &id).detail(json!({"delete_after": when})),
+    )
+    .await?;
+    audit::append(
+        &mut tx,
+        &state.keys,
+        &actor,
+        Event::ok(&id, o).target("org", &id).detail(json!({"delete_after": when})),
+    )
+    .await?;
+    let admins: Vec<String> = sqlx::query_scalar(
+        "SELECT u.email FROM org_members m JOIN users u ON u.id = m.user_id WHERE m.org_id = ? AND m.role = 'admin' AND u.status = 'active'",
+    )
+    .bind(&id)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    for to in admins {
+        let body = match when {
+            Some(at) => format!(
+                "{name} is scheduled to be deleted from PublicServe on {}.\n\nEverything in it, including reports and the audit log, \
+                 will be removed then. If you need the audit log, export it from the organisation's audit page before that date.\n\n\
+                 If this is a mistake, contact your PublicServe administrator.\n",
+                ui::fmt_time(at)
+            ),
+            None => {
+                format!("The scheduled deletion of {name} from PublicServe has been cancelled. Nothing was removed.\n")
+            }
+        };
+        state.mailer.send_in_background(crate::mail::Outgoing {
+            to,
+            subject: format!("{name}: scheduled deletion on PublicServe"),
+            body,
+        });
+    }
+    Ok(Redirect::to(&format!("/admin/orgs/{id}")).into_response())
+}
+
+async fn erase_user(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    client: Client,
+    Path(user_id): Path<String>,
+    Form(f): Form<CsrfOnly>,
+) -> AppResult<Response> {
+    user.require_platform_admin()?;
+    user.check_csrf(&f.csrf)?;
+    if user_id == user.id {
+        return Err(bad("Erase your own account from your account page."));
+    }
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users WHERE id = ?)")
+        .bind(&user_id)
+        .fetch_one(&state.db.r)
+        .await?;
+    if !exists {
+        return Err(AppError::NotFound);
+    }
+    if let Some(why) = crate::governance::erasure_blocker(&state, &user_id).await? {
+        return Err(bad(why));
+    }
+    crate::governance::erase_user(&state, &user.actor(&client), &user_id).await?;
+    Ok(ui::message_page("Erased", "The account's email, name, memberships, shares and sessions are gone.")
+        .into_response())
 }

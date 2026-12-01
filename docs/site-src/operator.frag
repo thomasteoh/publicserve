@@ -110,11 +110,21 @@ caddy reverse-proxy --from example-reports.net --to publicserve:8080</pre>
 </ol>
 <p>Downgrading to an older release after a migration isn't supported. Restore the backup instead.</p>
 
+<h2>Rotating the master key</h2>
+<p>Rotate the master key if it may have been exposed, or on whatever schedule your policy sets.</p>
+<ol>
+  <li>Generate a new key with <code>publicserve gen-key</code> and back it up.</li>
+  <li>Stop PublicServe and back up the database.</li>
+  <li>Run <code>publicserve rotate-keys</code> with <code>PUBLICSERVE_MASTER_KEY</code> set to the new key and <code>PUBLICSERVE_MASTER_KEY_PREVIOUS</code> set to the current one.</li>
+  <li>Start PublicServe with the new key. The previous key isn't needed any more.</li>
+</ol>
+<p>The command works in one transaction. It rewraps every organisation's key, and keeps the old key version's signing keys inside the database, wrapped under the new key. API tokens, share links and the whole audit history keep working and keep verifying. Report files aren't re-encrypted: their keys are random per organisation and are now wrapped only under the new master key. Rotation protects everything from then on, but if an old key and a copy of the database were both exposed, treat the content in that copy as exposed. Readers with a report open need to reload it. If <code>PUBLICSERVE_MASTER_KEY_PREVIOUS</code> isn't the current key, nothing changes and the command says so.</p>
+
 <h2>Health, logs and jobs</h2>
 <ul>
   <li><code>GET /healthz</code> returns 200 when the database answers. The image's <code>HEALTHCHECK</code> runs <code>publicserve healthcheck</code>.</li>
   <li>Logs are JSON lines on stdout. Every response carries an <code>x-request-id</code> header, and error pages show the same id, so a user's screenshot leads you straight to the log line.</li>
-  <li>Housekeeping runs hourly and audit verification daily. The platform admin page shows their last results, and a failed verification puts a warning at the top.</li>
+  <li>Background jobs run on their own: housekeeping hourly; email notifications and source syncs every minute; audit verification, retention and the daily digest once a day. The platform admin page shows each job's last result, and a failed verification puts a warning at the top.</li>
 </ul>
 
 <h2>Verifying the audit log</h2>

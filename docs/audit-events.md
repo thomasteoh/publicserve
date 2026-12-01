@@ -20,7 +20,7 @@ Chain `platform` holds sign-in and platform admin events. Each organisation has 
 | `platform.job_run` | platform | | `job`. Manual runs only |
 | `user.display_name_changed` | platform | user | `to` |
 | `org.created`, `org.renamed`, `org.suspended`, `org.reactivated` | org | org | |
-| `org.settings_changed` | org | org | `setting`, `from`, `to` |
+| `org.settings_changed` | org | org | `setting`, `from`, `to`. Records changes that keep less history carry `severity: high` |
 | `member.added` | org | user | `email`, `role`, `new_user` |
 | `member.role_changed` | org | user | `from`, `to` |
 | `member.removed` | org | user | |
@@ -35,7 +35,7 @@ Chain `platform` holds sign-in and platform admin events. Each organisation has 
 | `report.moved` | org | report | `from`, `to` (space ids), `gained`, `lost` |
 | `version.published` | org | version | `report`, `entrypoint`, `files`, `bytes`, `current` |
 | `version.promoted` | org | version | `report` |
-| `version.withdrawn` | org | version | `report`. Files deleted, row kept |
+| `version.withdrawn` | org | version | `report`, and `reason: retention` when the retention job did it. Files deleted, row kept |
 | `token.created` | org | token | `name`, `space`, `days`, `prefix`, `scope` (`publish` or `sync`) |
 | `token.revoked` | org | token | |
 | `content.view` | org | version | `report`, `path`. HTML documents only. `actor_type` is `user` or `link` |
@@ -53,3 +53,11 @@ Chain `platform` holds sign-in and platform admin events. Each organisation has 
 | `source.deleted` | org | source | `name`, `location` |
 | `source.synced` | org | source | `run`, `seen`, `published`, `unchanged`, `failed`, `error`. Outcome `error` if the run failed. Versions it publishes have `actor_type` `source` |
 | `audit.read`, `audit.exported` | either | | |
+| `audit.checkpoint` | org | | `through_seq`, `last_mac`, `deleted`, `retention_days`. Written by the retention job before it removes older events; verification resumes from `last_mac` |
+| `org.deletion_scheduled`, `org.deletion_cancelled` | org | org | `delete_after` |
+| `platform.org_deletion_scheduled`, `platform.org_deletion_cancelled` | platform | org | `delete_after` |
+| `platform.org_deleted` | platform | org | `slug`, `name`, `versions`, `audit_events`. The org's own chain is removed with it |
+| `platform.keys_rotated` | platform | | `from`, `to`, `orgs`. Signed with the new key |
+| `space.retention_changed` | org | space | `keep_versions`, `keep_days` |
+| `user.data_exported` | platform | user | |
+| `user.erased` | platform | user | The actor is the person themselves or a platform admin |

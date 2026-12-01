@@ -99,6 +99,14 @@
     <p>Each organisation has its own chain of events, and the platform has one. Every event's HMAC covers the previous event's HMAC and the event itself. Events are written in the same transaction as the change they describe, so a change can't happen without its record. Database triggers refuse updates and deletes on the audit table.</p>
     <p><code>publicserve audit-verify</code> walks every chain and reports the first break. Org admins and auditors can export their chain as JSON Lines and verify it offline. Reading and exporting the log are themselves audit events.</p>
 
+    <h2>Retention, rotation and deletion</h2>
+    <ul>
+      <li><strong>Audit retention</strong> is set per organisation: at least 90 days, two years by default, or forever. Old events can only be removed by the retention job, which first appends a signed checkpoint naming the last event it removes, so the remaining log still verifies. Keeping less history is recorded as a high-severity change.</li>
+      <li><strong>Key rotation</strong> replaces the master key in one transaction. Organisation keys are rewrapped, and earlier versions' signing keys are kept in the database under the new key, so tokens, links and the full audit history keep verifying.</li>
+      <li><strong>Deleting an organisation</strong> waits 14 days, during which its admins are warned and can export the audit log. Then its reports, encryption key and audit log are removed. With the key gone, backups of its files can't be decrypted.</li>
+      <li><strong>Erasing a person</strong> removes their email, name, memberships, shares and sessions. Records of their past actions stay until retention removes them, which both the Australian Privacy Principles and the GDPR allow for records kept to show what happened.</li>
+    </ul>
+
     <h2>Personal data held</h2>
     <p>Email address, an optional display name, session metadata, and audit metadata including IP address and user agent. IP recording can be set to full, truncated to /24 and /48, or off. PublicServe makes no outbound calls except to the SMTP server you configure: no telemetry, no update checks, and no fonts or scripts from CDNs. This website follows the same rule.</p>
 
@@ -106,7 +114,7 @@
     <ul>
       <li><strong>Anyone who can read a report can copy it.</strong> Save as, view source, screenshots and photographs all work. No product setting changes that.</li>
       <li><strong>Email account takeover.</strong> Whoever controls a person's mailbox can sign in as them. That's the cost of magic links. A second factor isn't built yet.</li>
-      <li><strong>Someone holding both the database and the master key</strong> can rewrite the audit log and re-chain it. The chain proves nothing was changed without the key. A daily digest emailed to org admins, so a rewrite would have to beat a copy the attacker doesn't control, is on the roadmap.</li>
+      <li><strong>Someone holding both the database and the master key</strong> can rewrite the audit log and re-chain it. The chain proves nothing was changed without the key. The daily digest narrows this: org admins get an emailed fingerprint of the latest event each day, so a rewrite has to get past copies the attacker doesn't control.</li>
       <li><strong>Browser sandbox bugs</strong>, unless you use a separate content domain. Without one, the iframe sandbox is the only barrier between report code and the app's origin.</li>
       <li><strong>Reports that need localStorage or cookies</strong> break under the sandbox, because those APIs throw instead of failing quietly. PublicServe warns at upload when a report's script mentions them.</li>
     </ul>

@@ -30,6 +30,7 @@ pub fn routes() -> Router<AppState> {
         .route("/o/{org}/members/{user_id}/remove", post(remove_member))
         .route("/o/{org}/settings", get(settings_page).post(save_settings))
         .route("/o/{org}/settings/sharing", post(save_sharing))
+        .route("/o/{org}/settings/records", post(save_records))
         .route("/o/{org}/settings/revoke-grants", post(revoke_all_grants))
         .route("/o/{org}/settings/revoke-links", post(revoke_all_links))
         .route("/o/{org}/audit", get(audit_page))
@@ -54,10 +55,19 @@ async fn index(State(state): State<AppState>, user: CurrentUser, Path(slug): Pat
     .fetch_all(&state.db.r)
     .await?;
 
+    let delete_after: Option<i64> =
+        sqlx::query_scalar("SELECT delete_after FROM orgs WHERE id = ?").bind(&org.id).fetch_one(&state.db.r).await?;
     Ok(ui::page(
         &org.name,
         Some(&user),
         html! {
+            @if let Some(at) = delete_after {
+                div.notice.warn {
+                    strong { "This organisation is scheduled for deletion on " (ui::fmt_time(at)) ". " }
+                    "Everything in it, including reports and the audit log, will be removed then. "
+                    @if org.can_audit() { a href={ "/o/" (org.slug) "/audit.jsonl" } { "Export the audit log" } " before then if you need it." }
+                }
+            }
             h1 { (org.name) }
             p.muted {
                 "Your role: " span.badge { (org.role) }
@@ -467,6 +477,7 @@ async fn settings_page(
     let global = &state.cfg.content_allowed_hosts;
     let sh = sharing(&state.db.r, &org.id).await?;
     let (live_grants, live_links) = live_shares(&state.db.r, &org.id).await?;
+    let (retention, digest) = records(&state.db.r, &org.id).await?;
     Ok(ui::page(
         "Settings",
         Some(&user),
@@ -488,6 +499,17 @@ async fn settings_page(
                     label for="hosts" { "One https origin per line" }
                     textarea #hosts name="content_hosts" rows="5" placeholder="https://cdn.plot.ly" { (hosts.join("\n")) }
                     button type="submit" { "Save" }
+                }
+            }
+            div.card {
+                h2 { "Records" }
+                form.stack method="post" action={ "/o/" (org.slug) "/settings/records" } {
+                    (ui::csrf(&user))
+                    label for="retention" { "Keep the audit log for this many days (at least 90, or 0 to keep everything)" }
+                    input #retention type="number" name="audit_retention_days" min="0" value=(retention);
+                    p.muted { "Older events are removed by a daily job, which first records a signed checkpoint so the remaining log still verifies. Shortening this is itself recorded." }
+                    label { input type="checkbox" name="daily_digest" value="1" checked[digest]; " Email org admins a daily summary with the audit log's latest fingerprint" }
+                    button type="submit" { "Save records settings" }
                 }
             }
             div.card {
@@ -757,6 +779,69 @@ async fn revoke_all_links(
         &state.keys,
         &user.actor(&client),
         Event::ok(&org.id, "share.all_links_revoked").detail(json!({"count": n})),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Redirect::to(&format!("/o/{}/settings", org.slug)).into_response())
+}
+
+// --- Records -------------------------------------------------------------------
+
+async fn records(pool: &sqlx::SqlitePool, org_id: &str) -> sqlx::Result<(i64, bool)> {
+    Ok(sqlx::query_as("SELECT audit_retention_days, daily_digest FROM org_settings WHERE org_id = ?")
+        .bind(org_id)
+        .fetch_optional(pool)
+        .await?
+        .unwrap_or((730, true)))
+}
+
+#[derive(Deserialize)]
+struct RecordsForm {
+    #[serde(rename = "_csrf")]
+    csrf: String,
+    audit_retention_days: i64,
+    daily_digest: Option<String>,
+}
+
+async fn save_records(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    client: Client,
+    Path(slug): Path<String>,
+    Form(f): Form<RecordsForm>,
+) -> AppResult<Response> {
+    let org = org_ctx(&state.db.r, &user.id, &slug).await?;
+    org.require_admin()?;
+    user.check_csrf(&f.csrf)?;
+    let days = f.audit_retention_days;
+    if days != 0 && !(crate::governance::MIN_RETENTION_DAYS..=36_500).contains(&days) {
+        return Err(bad("Keep the audit log for at least 90 days, or 0 to keep everything."));
+    }
+    let (old_days, old_digest) = records(&state.db.r, &org.id).await?;
+    let digest = f.daily_digest.is_some();
+    // Less history kept, or a digest turned off, weakens the record.
+    let weakened =
+        (old_days == 0 && days != 0) || (days != 0 && old_days != 0 && days < old_days) || (old_digest && !digest);
+    let mut tx = state.db.w.begin().await?;
+    sqlx::query(
+        "INSERT INTO org_settings (org_id, audit_retention_days, daily_digest) VALUES (?,?,?) \
+         ON CONFLICT (org_id) DO UPDATE SET audit_retention_days = excluded.audit_retention_days, daily_digest = excluded.daily_digest",
+    )
+    .bind(&org.id)
+    .bind(days)
+    .bind(digest)
+    .execute(&mut *tx)
+    .await?;
+    audit::append(
+        &mut tx,
+        &state.keys,
+        &user.actor(&client),
+        Event::ok(&org.id, "org.settings_changed").target("org", &org.id).detail(json!({
+            "setting": "records",
+            "from": {"audit_retention_days": old_days, "daily_digest": old_digest},
+            "to": {"audit_retention_days": days, "daily_digest": digest},
+            "severity": if weakened { "high" } else { "normal" },
+        })),
     )
     .await?;
     tx.commit().await?;

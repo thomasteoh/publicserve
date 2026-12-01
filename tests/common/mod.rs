@@ -97,10 +97,20 @@ impl TestApp {
         tweak(&mut cfg);
         let db = publicserve::db::open(dir.path()).await.unwrap();
         let mails = Arc::new(Mutex::new(Vec::new()));
-        let state = AppState::new(cfg, db, Mailer::Memory(mails.clone())).unwrap();
+        let state = AppState::new(cfg, db, Mailer::Memory(mails.clone())).await.unwrap();
         publicserve::content::startup(&state).await.unwrap();
         let app = publicserve::web::router(state.clone());
         TestApp { app, state, mails, dir }
+    }
+
+    /// Starts a fresh app on the same database and data directory, as after a
+    /// restart, with a changed config.
+    pub async fn restart(self, tweak: impl FnOnce(&mut Config)) -> Self {
+        let mut cfg = test_config(self.dir.path());
+        tweak(&mut cfg);
+        let state = AppState::new(cfg, self.state.db.clone(), Mailer::Memory(self.mails.clone())).await.unwrap();
+        let app = publicserve::web::router(state.clone());
+        TestApp { app, state, mails: self.mails, dir: self.dir }
     }
 
     pub async fn send(&self, b: &mut Browser, req: axum::http::request::Builder, body: Body) -> Res {

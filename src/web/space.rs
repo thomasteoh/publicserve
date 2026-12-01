@@ -42,6 +42,7 @@ pub fn routes() -> Router<AppState> {
         .route("/o/{org}/s/{space}/r/{report}/move", get(move_preview).post(move_report))
         .route("/o/{org}/s/{space}/r/{report}/versions/{version}/withdraw", post(withdraw))
         .route("/o/{org}/s/{space}/rename", post(rename_space))
+        .route("/o/{org}/s/{space}/retention", post(set_retention))
         .route("/o/{org}/s/{space}/delete", post(delete_space))
 }
 
@@ -72,6 +73,11 @@ async fn index(
     };
     let base = s.base();
     let following = crate::web::notify::is_subscribed(&state.db.r, &user.id, "space", &s.id).await?;
+    let (keep_versions, keep_days): (Option<i64>, Option<i64>) =
+        sqlx::query_as("SELECT keep_versions, keep_days FROM spaces WHERE id = ?")
+            .bind(&s.id)
+            .fetch_one(&state.db.r)
+            .await?;
 
     Ok(ui::page(
         &s.name,
@@ -120,6 +126,13 @@ async fn index(
                             label { "Name" input type="text" name="name" value=(s.name) required maxlength="100"; }
                             button.secondary type="submit" { "Rename" }
                         }
+                        form.inline method="post" action={ (base) "/retention" } {
+                            (ui::csrf(&user))
+                            label { "Keep the newest versions of each report" input type="number" name="keep_versions" min="1" max="10000" value=[keep_versions] placeholder="all"; }
+                            label { "Keep versions for days" input type="number" name="keep_days" min="1" max="36500" value=[keep_days] placeholder="forever"; }
+                            button.secondary type="submit" { "Save retention" }
+                        }
+                        p.muted { "Versions outside these limits are withdrawn by a daily job and the withdrawal is recorded. The current version is always kept." }
                         @if reports.is_empty() {
                             form method="post" action={ (base) "/delete" } {
                                 (ui::csrf(&user))
@@ -420,6 +433,8 @@ async fn view(
     };
 
     let following = crate::web::notify::is_subscribed(&state.db.r, &user.id, "report", &report_id).await?;
+    let readers =
+        if s.can_manage() { who_can_read(&state, &s, &report_id, archived.is_some()).await? } else { Vec::new() };
     let share_panel =
         crate::web::share::panel(&state, &user, &s, &report_id, &format!("{}/r/{}", s.base(), report)).await?;
     let shown = match q.v.as_deref() {
@@ -515,6 +530,13 @@ async fn view(
                             form.inline method="get" action={ (base) "/move" } {
                                 label { "Move to space" select name="to" { @for (sl, nm) in &other_spaces { option value=(sl) { (nm) } } } }
                                 button.secondary type="submit" { "Review move" }
+                            }
+                        }
+                        @if s.can_manage() {
+                            h2 { "Who can read this right now" }
+                            table {
+                                tr { th { "Who" } th { "Why" } }
+                                @for (who, why) in &readers { tr { td { (who) } td.muted { (why) } } }
                             }
                         }
                         (share_panel)
@@ -952,4 +974,119 @@ async fn delete_space(
     .await?;
     tx.commit().await?;
     Ok(Redirect::to(&format!("/o/{}", s.org.slug)).into_response())
+}
+
+#[derive(Deserialize)]
+struct RetentionForm {
+    #[serde(rename = "_csrf")]
+    csrf: String,
+    keep_versions: Option<String>,
+    keep_days: Option<String>,
+}
+
+fn opt_num(v: &Option<String>, range: std::ops::RangeInclusive<i64>, what: &str) -> AppResult<Option<i64>> {
+    match v.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some(x) => x
+            .parse()
+            .ok()
+            .filter(|n| range.contains(n))
+            .map(Some)
+            .ok_or_else(|| bad(format!("{what} must be between {} and {}.", range.start(), range.end()))),
+    }
+}
+
+async fn set_retention(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    client: Client,
+    Path((org, space)): Path<(String, String)>,
+    Form(f): Form<RetentionForm>,
+) -> AppResult<Response> {
+    let s = space_ctx(&state.db.r, &user.id, &org, &space).await?;
+    s.org.require_admin()?;
+    user.check_csrf(&f.csrf)?;
+    let keep_versions = opt_num(&f.keep_versions, 1..=10_000, "Versions to keep")?;
+    let keep_days = opt_num(&f.keep_days, 1..=36_500, "Days to keep")?;
+    let mut tx = state.db.w.begin().await?;
+    sqlx::query("UPDATE spaces SET keep_versions = ?, keep_days = ? WHERE id = ?")
+        .bind(keep_versions)
+        .bind(keep_days)
+        .bind(&s.id)
+        .execute(&mut *tx)
+        .await?;
+    audit::append(
+        &mut tx,
+        &state.keys,
+        &user.actor(&client),
+        Event::ok(&s.org.id, "space.retention_changed").target("space", &s.id).detail(json!({
+            "keep_versions": keep_versions, "keep_days": keep_days,
+        })),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Redirect::to(&s.base()).into_response())
+}
+
+/// Everyone who can read a report and why, from the same rules the server
+/// enforces: org admins, space members, unexpired grants, live share links.
+async fn who_can_read(
+    state: &AppState,
+    s: &SpaceCtx,
+    report_id: &str,
+    archived: bool,
+) -> AppResult<Vec<(String, String)>> {
+    let pool = &state.db.r;
+    let mut out: Vec<(String, String)> = sqlx::query_as(
+        "SELECT COALESCE(u.display_name || ' <' || u.email || '>', u.email) || CASE WHEN u.status = 'invited' THEN ' (not signed in yet)' ELSE '' END, 'org admin' \
+         FROM org_members m JOIN users u ON u.id = m.user_id \
+         WHERE m.org_id = ? AND m.role = 'admin' AND u.status != 'disabled' ORDER BY u.email",
+    )
+    .bind(&s.org.id)
+    .fetch_all(pool)
+    .await?;
+    out.extend(
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT COALESCE(u.display_name || ' <' || u.email || '>', u.email) || CASE WHEN u.status = 'invited' THEN ' (not signed in yet)' ELSE '' END, 'space ' || sm.role \
+             FROM space_members sm JOIN users u ON u.id = sm.user_id \
+             JOIN org_members m ON m.user_id = u.id AND m.org_id = ? AND m.role != 'admin' \
+             WHERE sm.space_id = ? AND u.status != 'disabled' ORDER BY u.email",
+        )
+        .bind(&s.org.id)
+        .bind(&s.id)
+        .fetch_all(pool)
+        .await?,
+    );
+    // Grants and links stop working while a report is archived.
+    if !archived {
+        let grants: Vec<(String, Option<i64>)> = sqlx::query_as(
+            "SELECT COALESCE(u.display_name || ' <' || u.email || '>', u.email) || CASE WHEN u.status = 'invited' THEN ' (not signed in yet)' ELSE '' END, g.expires_at \
+             FROM report_grants g JOIN users u ON u.id = g.user_id \
+             WHERE g.report_id = ? AND u.status != 'disabled' AND (g.expires_at IS NULL OR g.expires_at > unixepoch()) ORDER BY u.email",
+        )
+        .bind(report_id)
+        .fetch_all(pool)
+        .await?;
+        out.extend(grants.into_iter().map(|(who, exp)| {
+            (
+                who,
+                match exp {
+                    Some(e) => format!("shared until {}", ui::fmt_time(e)),
+                    None => "shared".into(),
+                },
+            )
+        }));
+        let links: Vec<(String, i64, Option<i64>, i64)> = sqlx::query_as(
+            "SELECT label, expires_at, max_views, views FROM share_links \
+             WHERE report_id = ? AND revoked_at IS NULL AND expires_at > unixepoch() AND (max_views IS NULL OR views < max_views)",
+        )
+        .bind(report_id)
+        .fetch_all(pool)
+        .await?;
+        out.extend(links.into_iter().map(|(label, exp, max, views)| {
+            let left = max.map(|m| format!(", {} views left", m - views)).unwrap_or_default();
+            (format!("Anyone with the link \"{label}\""), format!("share link until {}{left}", ui::fmt_time(exp)))
+        }));
+    }
+    Ok(out)
 }
