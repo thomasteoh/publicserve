@@ -36,7 +36,7 @@ Chain `platform` holds sign-in and platform admin events. Each organisation has 
 | `version.published` | org | version | `report`, `entrypoint`, `files`, `bytes`, `current` |
 | `version.promoted` | org | version | `report` |
 | `version.withdrawn` | org | version | `report`. Files deleted, row kept |
-| `token.created` | org | token | `name`, `space`, `days`, `prefix` |
+| `token.created` | org | token | `name`, `space`, `days`, `prefix`, `scope` (`publish` or `sync`) |
 | `token.revoked` | org | token | |
 | `content.view` | org | version | `report`, `path`. HTML documents only. `actor_type` is `user` or `link` |
 | `share.grant_added` | org | report | `user`, `email`, `expires_at`, `external`, `new_user` |
@@ -47,4 +47,9 @@ Chain `platform` holds sign-in and platform admin events. Each organisation has 
 | `share.all_grants_revoked`, `share.all_links_revoked` | org | | `count` |
 | `version.notified` | org | version | `recipients`. When the publisher asked to email every reader |
 | `user.subscribed`, `user.unsubscribed` | org | report or space | |
+| `source.created` | org | source | `name`, `location`, `space`, `layout`, `schedule`, `auto_promote`, `test` |
+| `source.updated` | org | source | `schedule`, `auto_promote`, `paused` |
+| `source.credentials_replaced` | org | source | Never the credentials themselves |
+| `source.deleted` | org | source | `name`, `location` |
+| `source.synced` | org | source | `run`, `seen`, `published`, `unchanged`, `failed`, `error`. Outcome `error` if the run failed. Versions it publishes have `actor_type` `source` |
 | `audit.read`, `audit.exported` | either | | |

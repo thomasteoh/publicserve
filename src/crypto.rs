@@ -107,6 +107,27 @@ impl Keys {
     }
 }
 
+/// Seals a small secret (such as source credentials) with an org data key.
+/// `aad` binds it to where it's stored.
+pub fn seal_blob(dek: &[u8; 32], aad: &str, plaintext: &[u8]) -> Vec<u8> {
+    let cipher = Aes256Gcm::new_from_slice(dek).expect("32-byte key");
+    let nonce = random_bytes::<12>();
+    let ct = cipher
+        .encrypt(Nonce::from_slice(&nonce), Payload { msg: plaintext, aad: aad.as_bytes() })
+        .expect("encryption with a valid key cannot fail");
+    [nonce.as_slice(), &ct].concat()
+}
+
+pub fn open_blob(dek: &[u8; 32], aad: &str, sealed: &[u8]) -> anyhow::Result<Vec<u8>> {
+    if sealed.len() < 12 + 16 {
+        bail!("sealed value is truncated");
+    }
+    let cipher = Aes256Gcm::new_from_slice(dek).expect("32-byte key");
+    cipher
+        .decrypt(Nonce::from_slice(&sealed[..12]), Payload { msg: &sealed[12..], aad: aad.as_bytes() })
+        .map_err(|_| anyhow!("sealed value failed to open"))
+}
+
 pub fn random_bytes<const N: usize>() -> [u8; N] {
     let mut b = [0u8; N];
     rand::thread_rng().fill_bytes(&mut b);
@@ -252,6 +273,14 @@ mod tests {
         assert!(decrypt_all(&dek, "v/x/1", &ct).is_err(), "moved file must fail");
         let truncated = &ct[..HEADER + SEALED_CHUNK];
         assert!(decrypt_all(&dek, "v/x/0", truncated).is_err(), "dropping the last chunk must fail");
+    }
+
+    #[test]
+    fn blobs_bind_to_their_aad() {
+        let dek = [4u8; 32];
+        let sealed = seal_blob(&dek, "source:A", b"secret");
+        assert_eq!(open_blob(&dek, "source:A", &sealed).unwrap(), b"secret");
+        assert!(open_blob(&dek, "source:B", &sealed).is_err());
     }
 
     #[test]

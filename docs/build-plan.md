@@ -1,6 +1,6 @@
 # Build plan: phases 3 to 7
 
-Status 2026-12-01. Phases 0 to 3 are released as `v0.1.0`. Phases 4 and 5 are built, ready to tag as `v0.2.0` and `v0.3.0`. This plan covers everything else the PRD and the website promise. `PRD.md` still governs scope; this file says how and in what order.
+Status 2026-12-01. Phases 0 to 3 are released as `v0.1.0`. Phases 4, 5 and 6 are built, ready to tag as `v0.2.0`, `v0.3.0` and `v0.4.0`. This plan covers everything else the PRD and the website promise. `PRD.md` still governs scope; this file says how and in what order.
 
 ## Order, and why it changed
 

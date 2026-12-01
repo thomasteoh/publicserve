@@ -299,6 +299,7 @@ async fn read_chunk(f: &mut tokio::fs::File) -> io::Result<Vec<u8>> {
 /// Empties the temp dir and removes content left by uploads that never
 /// committed. Runs before the server accepts requests.
 pub async fn startup(state: &AppState) -> anyhow::Result<()> {
+    crate::sources::recover(state).await?;
     let store = &state.store;
     if tokio::fs::try_exists(&store.tmp).await? {
         tokio::fs::remove_dir_all(&store.tmp).await?;

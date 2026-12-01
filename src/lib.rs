@@ -13,5 +13,6 @@ pub mod mail;
 pub mod net;
 pub mod perm;
 pub mod ratelimit;
+pub mod sources;
 pub mod state;
 pub mod web;
