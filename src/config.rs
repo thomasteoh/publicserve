@@ -31,6 +31,10 @@ pub struct Config {
     pub trusted_proxies: Vec<IpNet>,
     pub audit_ip: AuditIp,
     pub content_allowed_hosts: Vec<String>,
+    /// Separate origin for report content, on a different site from `base_url`.
+    pub content_origin: Option<String>,
+    /// Object store URL for report files. `None` means `<data_dir>/content` on local disk.
+    pub store_url: Option<String>,
     pub dev: bool,
 }
 
@@ -55,6 +59,20 @@ pub fn parse_key(name: &str, value: &str) -> anyhow::Result<[u8; 32]> {
 
 pub fn origin_of(url: &Url) -> String {
     url.origin().ascii_serialization()
+}
+
+/// The registrable domain ("site") of a URL, or the bare host for IPs and
+/// single-label names. Cookies don't separate by port, so two origins on the same
+/// site share cookies; the content origin must be on another site.
+pub fn site_of(url: &Url) -> String {
+    match url.host() {
+        Some(url::Host::Domain(d)) => {
+            let d = d.to_ascii_lowercase();
+            psl::domain_str(&d).map(str::to_string).unwrap_or(d)
+        }
+        Some(ip) => ip.to_string(),
+        None => String::new(),
+    }
 }
 
 impl Config {
@@ -118,7 +136,26 @@ impl Config {
             None => Vec::new(),
         };
 
+        let content_origin = match var("PUBLICSERVE_CONTENT_URL")? {
+            None => None,
+            Some(v) => {
+                let u: Url = v.parse().context("PUBLICSERVE_CONTENT_URL is not a URL")?;
+                if u.scheme() != "https" && !dev {
+                    bail!("PUBLICSERVE_CONTENT_URL must be https://");
+                }
+                if site_of(&u) == site_of(&base_url) {
+                    bail!(
+                        "PUBLICSERVE_CONTENT_URL must be on a different site from PUBLICSERVE_BASE_URL \
+                         (for example reports.example.com and example-content.net), or browsers will share cookies between them"
+                    );
+                }
+                Some(origin_of(&u))
+            }
+        };
+
         Ok(Config {
+            content_origin,
+            store_url: var("PUBLICSERVE_STORE")?,
             base_origin: origin_of(&base_url),
             base_url,
             master_key,
@@ -149,5 +186,26 @@ impl Config {
 
     pub fn url(&self, path: &str) -> String {
         format!("{}{}", self.base_origin, path)
+    }
+
+    /// Origin report content is served from: the content origin if set, else the app.
+    pub fn content_base(&self) -> &str {
+        self.content_origin.as_deref().unwrap_or(&self.base_origin)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sites() {
+        let s = |u: &str| site_of(&u.parse().unwrap());
+        assert_eq!(s("https://reports.example.com"), "example.com");
+        assert_eq!(s("https://a.b.example.co.uk"), "example.co.uk");
+        assert_eq!(s("https://user.github.io"), "user.github.io");
+        assert_ne!(s("https://reports.example.com"), s("https://example-content.net"));
+        assert_eq!(s("http://localhost:8080"), s("http://localhost:9090"));
+        assert_ne!(s("http://localhost:8080"), s("http://127.0.0.1:9090"));
     }
 }

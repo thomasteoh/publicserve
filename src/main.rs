@@ -37,6 +37,12 @@ enum Cmd {
     },
     /// Write a consistent snapshot of the database to PATH.
     Backup { path: PathBuf },
+    /// Copy report files to another store (file://, s3:// or az://). Stop the
+    /// server first, then point PUBLICSERVE_STORE at the target and restart.
+    StoreMigrate {
+        #[arg(long)]
+        to: String,
+    },
 }
 
 #[tokio::main]
@@ -50,6 +56,7 @@ async fn main() -> anyhow::Result<()> {
         }
         Cmd::AuditVerify { file } => audit_verify(file).await,
         Cmd::Backup { path } => backup(path).await,
+        Cmd::StoreMigrate { to } => store_migrate(&to).await,
     }
 }
 
@@ -75,7 +82,8 @@ async fn serve() -> anyhow::Result<()> {
         }
     };
     let listen = cfg.listen;
-    let state = AppState::new(cfg, db, mailer);
+    let state = AppState::new(cfg, db, mailer).context("preparing content store")?;
+    tracing::info!(store = %state.store.location, content_origin = ?state.cfg.content_origin, "content");
     content::startup(&state).await.context("preparing content store")?;
 
     tokio::spawn(publicserve::jobs::run_scheduler(state.clone()));
@@ -173,5 +181,23 @@ async fn backup(path: PathBuf) -> anyhow::Result<()> {
     }
     sqlx::query("VACUUM INTO ?").bind(path.to_string_lossy().to_string()).execute(&db.w).await?;
     println!("wrote {}", path.display());
+    Ok(())
+}
+
+async fn store_migrate(to: &str) -> anyhow::Result<()> {
+    let data_dir: PathBuf = std::env::var("PUBLICSERVE_DATA_DIR").unwrap_or_else(|_| "/data".into()).into();
+    let tmp = data_dir.join("tmp");
+    let source = match std::env::var("PUBLICSERVE_STORE").ok().filter(|s| !s.is_empty()) {
+        Some(url) => content::Store::from_url(&url, tmp.clone())?,
+        None => content::Store::local(data_dir.join("content"), tmp.clone())?,
+    };
+    let target = content::Store::from_url(to, tmp)?;
+    if source.location == target.location {
+        bail!("source and target are the same store");
+    }
+    println!("copying {} -> {}", source.location, target.location);
+    let (files, bytes) = source.copy_to(&target).await?;
+    println!("copied {files} files ({bytes} bytes), sizes verified");
+    println!("now set PUBLICSERVE_STORE={to} and restart. The source is untouched; delete it once you're satisfied.");
     Ok(())
 }

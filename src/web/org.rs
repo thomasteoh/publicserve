@@ -378,6 +378,7 @@ async fn audit_page(
         return Err(AppError::NotFound);
     }
     let rows = audit::page(&state.db.r, &org.id, q.before, 100).await?;
+    let names = audit::target_names(&state.db.r, &rows).await?;
     let mut tx = state.db.w.begin().await?;
     audit::append(&mut tx, &state.keys, &user.actor(&client), Event::ok(&org.id, "audit.read")).await?;
     tx.commit().await?;
@@ -393,7 +394,7 @@ async fn audit_page(
                 a href={ "/o/" (org.slug) "/audit.jsonl" } { "Export as JSON Lines" }
                 " to keep a copy or verify it offline with " code { "publicserve audit-verify --file" } "."
             }
-            (ui::audit_table(&rows, &base))
+            (ui::audit_table(&rows, &names, &base))
         },
     ))
 }

@@ -50,11 +50,13 @@ pub fn content_type(path: &str) -> Option<&'static str> {
 }
 
 pub fn content_csp(state: &AppState, org_hosts: &[String]) -> String {
-    let base = &state.cfg.base_origin;
+    // 'self' is ambiguous for an opaque origin, so name the content origin too.
+    let own = state.cfg.content_base();
+    let app = &state.cfg.base_origin;
     let extra = state.cfg.content_allowed_hosts.iter().chain(org_hosts).cloned().collect::<Vec<_>>().join(" ");
     format!(
-        "sandbox {SANDBOX}; default-src 'self' {base} data: blob: 'unsafe-inline' 'unsafe-eval' {extra}; \
-         connect-src 'self' {base} {extra}; form-action 'none'; base-uri 'self'; frame-ancestors {base}"
+        "sandbox {SANDBOX}; default-src 'self' {own} data: blob: 'unsafe-inline' 'unsafe-eval' {extra}; \
+         connect-src 'self' {own} {extra}; form-action 'none'; base-uri 'self'; frame-ancestors {app}"
     )
 }
 

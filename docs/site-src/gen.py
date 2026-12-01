@@ -50,7 +50,7 @@ def page(fname, title, desc, body):
 <footer>
   <div class="wrap">
     <a class="brand" href="../"><img src="../img/mark.svg" alt="" width="24" height="24"> PublicServe</a>
-    <span>MIT licensed. Written in Rust.</span>
+    <span>Open source under the MIT licence.</span>
     <div class="links">
       <a href="../security.html">Security</a>
       <a href="https://github.com/thomasteoh/publicserve">GitHub</a>

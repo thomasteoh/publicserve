@@ -52,7 +52,8 @@ iframe.report { display: block; width: 100%; height: calc(100vh - 6.5rem); borde
 details summary { cursor: pointer; }
 .scroll { overflow-x: auto; border-radius: 8px; }
 td.nowrap { white-space: nowrap; }
-table.audit td.detail { max-width: 26rem; }
+table.audit td.detail { max-width: 22rem; }
+table.audit td.detail summary { color: var(--muted); font-size: .85rem; }
 table.audit td.detail code, table.audit code.id { word-break: break-all; font-size: .8rem; }
 .card > h2:first-child { margin-top: 0; }
 table + .card, .scroll + p, table + div.card { margin-top: 1rem; }

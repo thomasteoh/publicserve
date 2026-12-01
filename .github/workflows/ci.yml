@@ -49,6 +49,36 @@ jobs:
             exit 1
           fi
 
+  stores:
+    # Runs the S3 and Azure store tests against SeaweedFS and Azurite.
+    runs-on: ubuntu-24.04
+    env:
+      AWS_ENDPOINT: http://127.0.0.1:8333
+      AWS_ALLOW_HTTP: "true"
+      AWS_REGION: us-east-1
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      AZURE_STORAGE_USE_EMULATOR: "true"
+      AZURE_STORAGE_ACCOUNT_NAME: devstoreaccount1
+      # Azurite's published development key, not a secret.
+      AZURE_STORAGE_ACCOUNT_KEY: Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==
+      PUBLICSERVE_TEST_S3: s3://publicserve/ci
+      PUBLICSERVE_TEST_AZURE: az://publicserve/ci
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Start SeaweedFS and Azurite
+        run: |
+          docker run -d --network host chrislusf/seaweedfs:latest server -dir=/data -ip=127.0.0.1 -ip.bind=127.0.0.1 \
+            -master.port=19333 -volume.port=18081 -filer.port=18888 -s3 -s3.port=8333
+          docker run -d --network host mcr.microsoft.com/azure-storage/azurite:latest \
+            azurite-blob --blobHost 127.0.0.1 --blobPort 10000 --skipApiVersionCheck --loose
+          for i in $(seq 1 30); do curl -fs -o /dev/null http://127.0.0.1:8333/ && break; sleep 2; done
+          curl -fsS -X PUT http://127.0.0.1:8333/publicserve
+          for i in $(seq 1 30); do python3 e2e/azurite-container.py publicserve | grep -q 201 && break; sleep 2; done
+      - run: cargo test --locked --test stores
+
   docker:
     runs-on: ubuntu-24.04
     steps:

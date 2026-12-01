@@ -43,14 +43,16 @@ pub fn routes() -> Router<AppState> {
         .route("/l/{token}", get(link_view).post(link_passcode))
 }
 
-/// Path to a version's entry page under a capability.
-pub fn content_src(cap: &str, version_id: &str, entrypoint: &str) -> String {
+/// URL of a version's entry page under a capability. Absolute when report content
+/// has its own origin, otherwise a path on the app's origin.
+pub fn content_src(state: &AppState, cap: &str, version_id: &str, entrypoint: &str) -> String {
     let entry: String = entrypoint
         .split('/')
         .map(|seg| url::form_urlencoded::byte_serialize(seg.as_bytes()).collect::<String>())
         .collect::<Vec<_>>()
         .join("/");
-    format!("/c/{cap}/{version_id}/{entry}")
+    let origin = state.cfg.content_origin.as_deref().unwrap_or("");
+    format!("{origin}/c/{cap}/{version_id}/{entry}")
 }
 
 // --- Management panel on the report page --------------------------------------
@@ -325,7 +327,7 @@ async fn grantee_view(
     let following = crate::web::notify::is_subscribed(&state.db.r, &user.id, "report", &r.id).await?;
     let frame = current
         .as_ref()
-        .map(|(v, entry, _)| content_src(&state.keys.mint_cap(&user.id, v, now() + CAP_TTL_SECS), v, entry));
+        .map(|(v, entry, _)| content_src(&state, &state.keys.mint_cap(&user.id, v, now() + CAP_TTL_SECS), v, entry));
     Ok(ui::shell(&r.title, Some(&user), "wide", html! {
         div.viewer-bar {
             span.crumbs { (r.org_name) " /" }
@@ -582,7 +584,7 @@ async fn render_link(state: &AppState, link: &LiveLink) -> AppResult<Response> {
     .await?
     .ok_or(AppError::NotFound)?;
     let cap_expiry = (now() + CAP_TTL_SECS).min(link.expires_at);
-    let src = content_src(&state.keys.mint_cap(&format!("L{}", link.id), version, cap_expiry), version, &entry);
+    let src = content_src(state, &state.keys.mint_cap(&format!("L{}", link.id), version, cap_expiry), version, &entry);
     Ok(noindex(
         ui::shell(&title, None, "wide", html! {
             div.viewer-bar {

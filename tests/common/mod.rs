@@ -79,17 +79,24 @@ pub fn test_config(dir: &std::path::Path) -> Config {
         trusted_proxies: vec![],
         audit_ip: AuditIp::Full,
         content_allowed_hosts: vec![],
+        content_origin: None,
+        store_url: None,
         dev: true,
     }
 }
 
 impl TestApp {
     pub async fn new() -> Self {
+        Self::with_config(|_| {}).await
+    }
+
+    pub async fn with_config(tweak: impl FnOnce(&mut Config)) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let cfg = test_config(dir.path());
+        let mut cfg = test_config(dir.path());
+        tweak(&mut cfg);
         let db = publicserve::db::open(dir.path()).await.unwrap();
         let mails = Arc::new(Mutex::new(Vec::new()));
-        let state = AppState::new(cfg, db, Mailer::Memory(mails.clone()));
+        let state = AppState::new(cfg, db, Mailer::Memory(mails.clone())).unwrap();
         publicserve::content::startup(&state).await.unwrap();
         let app = publicserve::web::router(state.clone());
         TestApp { app, state, mails, dir }

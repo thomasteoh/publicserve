@@ -429,12 +429,7 @@ async fn view(
     let base = format!("{}/r/{}", s.base(), report);
     let frame_src = shown.map(|v| {
         let cap = state.keys.mint_cap(&user.id, &v.0, now() + CAP_TTL_SECS);
-        let entry: String =
-            v.2.split('/')
-                .map(|seg| url::form_urlencoded::byte_serialize(seg.as_bytes()).collect::<String>())
-                .collect::<Vec<_>>()
-                .join("/");
-        format!("/c/{cap}/{}/{entry}", v.0)
+        crate::web::share::content_src(&state, &cap, &v.0, &v.2)
     });
 
     Ok(ui::shell(
