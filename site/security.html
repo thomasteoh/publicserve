@@ -27,12 +27,22 @@
 <div class="pagehead">
   <div class="wrap">
     <h1>Security and privacy</h1>
-    <p>Anyone who can publish a report can put arbitrary HTML and JavaScript in front of everyone who reads it. Everything below starts from that fact.</p>
+    <p>How PublicServe keeps reports away from people who shouldn't see them, keeps readers safe from the reports they open, and keeps a record you can rely on.</p>
   </div>
 </div>
 
 <section>
   <div class="wrap prose">
+
+    <h2>In short</h2>
+    <ul>
+      <li><strong>Only the people you choose can open a report.</strong> Access is checked every time a page or file loads, so removing someone takes effect immediately.</li>
+      <li><strong>A report can't harm the person reading it.</strong> Reports run in a sandbox: their charts work, but they can't see the reader's login or send data anywhere.</li>
+      <li><strong>Whoever runs the server can't read your reports.</strong> Files are encrypted with a separate key for each organisation, and the server's administrator can't see inside organisations.</li>
+      <li><strong>The access record shows if it's been tampered with.</strong> Every event is chained to the one before, and the chain can be checked offline.</li>
+      <li><strong>Your data stays where you put it.</strong> PublicServe runs on your infrastructure and talks only to the email server you give it.</li>
+    </ul>
+    <p>The rest of this page is the detail, for security reviewers.</p>
 
     <h2>Report content runs sandboxed</h2>
     <p>The viewer shows a report inside an iframe with <code>sandbox="allow-scripts allow-popups allow-downloads"</code>. The report's own responses carry the same sandbox in their <code>Content-Security-Policy</code>, so it applies even when someone opens the content URL directly.</p>
@@ -67,7 +77,10 @@
 
     <h2>Content is encrypted per organisation</h2>
     <p>Each organisation gets its own random 256-bit data key, stored wrapped under a key derived from the instance's master key. Report files are encrypted with AES-256-GCM in 64 KiB chunks. Each file's storage location is bound in as associated data, so swapping two files on disk makes both fail to decrypt, and so does truncating one.</p>
-    <p>Whoever operates the disk or bucket underneath sees ciphertext. Backups hold ciphertext too, so they're only as sensitive as wherever the master key is kept.</p>
+    <p>Whoever operates the disk, S3 bucket or Azure container underneath sees only ciphertext. Cloud credentials come from the environment or the platform's instance identity and are never stored in the database. Backups hold ciphertext too, so they're only as sensitive as wherever the master key is kept.</p>
+
+    <h2>A separate domain for report content</h2>
+    <p>Operators can serve report content from a second domain on a different site, such as <code>example-reports.net</code> alongside <code>reports.example.com</code>. PublicServe refuses to start if the two share a site, because browsers would then share cookies between them. Each domain answers only its own requests. Reports stay sandboxed either way; the second domain means that if a browser bug ever broke the sandbox, report code would land on a domain that has never held a PublicServe cookie.</p>
 
     <h2>The operator is kept out of the data</h2>
     <ul>
@@ -94,7 +107,7 @@
       <li><strong>Anyone who can read a report can copy it.</strong> Save as, view source, screenshots and photographs all work. No product setting changes that.</li>
       <li><strong>Email account takeover.</strong> Whoever controls a person's mailbox can sign in as them. That's the cost of magic links. A second factor isn't built yet.</li>
       <li><strong>Someone holding both the database and the master key</strong> can rewrite the audit log and re-chain it. The chain proves nothing was changed without the key. A daily digest emailed to org admins, so a rewrite would have to beat a copy the attacker doesn't control, is on the roadmap.</li>
-      <li><strong>Browser sandbox bugs.</strong> The iframe sandbox is the main defence. An optional separate content domain, so a sandbox bug would land somewhere with no PublicServe cookies at all, is planned.</li>
+      <li><strong>Browser sandbox bugs</strong>, unless you use a separate content domain. Without one, the iframe sandbox is the only barrier between report code and the app's origin.</li>
       <li><strong>Reports that need localStorage or cookies</strong> break under the sandbox, because those APIs throw instead of failing quietly. PublicServe warns at upload when a report's script mentions them.</li>
     </ul>
 
@@ -106,7 +119,7 @@
 <footer>
   <div class="wrap">
     <a class="brand" href="./"><img src="img/mark.svg" alt="" width="24" height="24"> PublicServe</a>
-    <span>MIT licensed. Written in Rust.</span>
+    <span>Open source under the MIT licence.</span>
     <div class="links">
       <a href="./">Home</a>
       <a href="docs/">Docs</a>

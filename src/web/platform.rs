@@ -701,6 +701,7 @@ async fn audit_page(
 ) -> AppResult<Markup> {
     user.require_platform_admin()?;
     let rows = audit::page(&state.db.r, PLATFORM, q.before, 100).await?;
+    let names = audit::target_names(&state.db.r, &rows).await?;
     let mut tx = state.db.w.begin().await?;
     audit::append(&mut tx, &state.keys, &user.actor(&client), Event::ok(PLATFORM, "audit.read")).await?;
     tx.commit().await?;
@@ -711,7 +712,7 @@ async fn audit_page(
             div.crumbs { a href="/admin" { "Platform admin" } " / audit" }
             h1 { "Platform audit log" }
             p.muted { "Sign-ins, organisation changes and platform admin changes. Organisation activity is in each organisation's own log." }
-            (ui::audit_table(&rows, "/admin/audit"))
+            (ui::audit_table(&rows, &names, "/admin/audit"))
         },
     ))
 }

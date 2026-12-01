@@ -32,6 +32,8 @@
   <tr><td><code>PUBLICSERVE_TRUSTED_PROXIES</code></td><td>no</td><td>Comma-separated CIDRs whose <code>X-Forwarded-For</code> is believed. Without it, the audit log records the proxy's address</td></tr>
   <tr><td><code>PUBLICSERVE_AUDIT_IP</code></td><td>no</td><td><code>full</code> (default), <code>truncated</code> to /24 and /48, or <code>none</code></td></tr>
   <tr><td><code>PUBLICSERVE_CONTENT_ALLOWED_HOSTS</code></td><td>no</td><td>https origins every organisation's reports may load from. Org admins can add their own</td></tr>
+  <tr><td><code>PUBLICSERVE_CONTENT_URL</code></td><td>no</td><td>A second origin that serves only report content. See below</td></tr>
+  <tr><td><code>PUBLICSERVE_STORE</code></td><td>no</td><td>Where report files live: <code>s3://bucket/prefix</code> or <code>az://container/prefix</code>. Default is <code>content/</code> on the data volume</td></tr>
   <tr><td><code>PUBLICSERVE_DEV</code></td><td>no</td><td>Allows <code>http://</code> and writes sign-in links to the log instead of sending them. Never in production</td></tr>
 </table>
 
@@ -65,11 +67,36 @@ chmod 600 master_key</pre>
   <span class="k">smtp_url</span>: { <span class="k">file</span>: <span class="s">./smtp_url</span> }</pre>
 <p>Uploads can be up to 250 MB. If your proxy limits request bodies, raise the limit on <code>/o/</code> and <code>/api/v1/</code> paths. Caddy has no limit by default; nginx needs <code>client_max_body_size 260m;</code>.</p>
 
+<h2>A separate domain for report content</h2>
+<p>Reports always run sandboxed, so their scripts can't touch a reader's session. A second domain adds another layer: if a browser bug ever broke the sandbox, report code would find itself on a domain that has never held a PublicServe cookie.</p>
+<p>Set <code>PUBLICSERVE_CONTENT_URL</code> to an origin on a <em>different site</em>, meaning a different registrable domain, not just a subdomain. <code>reports.example.com</code> with <code>example-reports.net</code> works. <code>reports.example.com</code> with <code>content.example.com</code> doesn't, because browsers treat subdomains of one site as the same site for cookies, and PublicServe refuses to start with it.</p>
+<p>Point both names at the same container and have the proxy keep the <code>Host</code> header, which Caddy and nginx do by default. PublicServe serves report content only on the content domain and everything else only on the main one.</p>
+<pre>caddy reverse-proxy --from reports.example.com --to publicserve:8080
+caddy reverse-proxy --from example-reports.net --to publicserve:8080</pre>
+
+<h2>Storing report files in S3 or Azure</h2>
+<p>By default report files live on the data volume. To keep them in object storage instead, set <code>PUBLICSERVE_STORE</code>:</p>
+<table>
+  <tr><th>Store</th><th>Value</th><th>Credentials</th></tr>
+  <tr><td>Amazon S3</td><td><code>s3://my-bucket/publicserve</code></td><td><code>AWS_ACCESS_KEY_ID</code>, <code>AWS_SECRET_ACCESS_KEY</code>, <code>AWS_REGION</code>, or the instance or task role</td></tr>
+  <tr><td>S3-compatible (R2, MinIO, SeaweedFS)</td><td><code>s3://my-bucket/publicserve</code></td><td>As above, plus <code>AWS_ENDPOINT</code></td></tr>
+  <tr><td>Azure Blob</td><td><code>az://my-container/publicserve</code></td><td><code>AZURE_STORAGE_ACCOUNT_NAME</code> with <code>AZURE_STORAGE_ACCOUNT_KEY</code>, a service principal, or managed identity</td></tr>
+</table>
+<p>The bucket only ever holds encrypted files, each organisation under its own key, so whoever runs the storage can't read reports. The database and the master key stay on your side. PublicServe needs read, write, list and delete on the prefix, and nothing else.</p>
+
+<h3>Moving between stores</h3>
+<ol>
+  <li>Stop PublicServe, so nothing is uploaded mid-copy.</li>
+  <li>Run <code>publicserve store-migrate --to s3://my-bucket/publicserve</code> with the target's credentials set. It copies every file and checks each size.</li>
+  <li>Set <code>PUBLICSERVE_STORE</code> to the target and start PublicServe.</li>
+  <li>Delete the old copy once you're satisfied. The command never deletes anything.</li>
+</ol>
+
 <h2>First sign-in</h2>
 <p>Open <code>/login</code> and enter the bootstrap address. Your first sign-in makes you the platform admin, and from then on the bootstrap variable does nothing. If every platform admin is later removed or disabled, the bootstrap address can sign in again to recover.</p>
 
 <h2>Backups</h2>
-<p>Back up three things: the database, the <code>content/</code> directory, and the master key. The first two live on the volume. The key must not.</p>
+<p>Back up three things: the database, the report files, and the master key. The database lives on the volume, and so do the report files unless you've moved them to S3 or Azure, in which case use that service's own versioning or backup. The key must not live on the volume.</p>
 <pre>docker compose exec publicserve publicserve backup /data/backup-$(date +%F).db
 <span class="c"># then copy /data/backup-*.db and /data/content/ off the host</span></pre>
 <p><code>backup</code> takes a consistent snapshot with <code>VACUUM INTO</code> while the server keeps running. Report files are encrypted, so a backup is only as sensitive as wherever the master key is. Without the key, nobody can decrypt the backup, including you.</p>

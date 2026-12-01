@@ -83,7 +83,7 @@ pub fn fmt_bytes(n: i64) -> String {
 }
 
 /// Audit table with "older" paging. `base` is the page URL without a query.
-pub fn audit_table(rows: &[Row], base: &str) -> Markup {
+pub fn audit_table(rows: &[Row], names: &std::collections::HashMap<String, String>, base: &str) -> Markup {
     html! {
         @if rows.is_empty() {
             p.muted { "No events." }
@@ -93,13 +93,28 @@ pub fn audit_table(rows: &[Row], base: &str) -> Markup {
                 @for r in rows {
                     tr {
                         td.nowrap { (fmt_time_ms(r.ts_ms)) }
-                        td { (r.actor_label.as_deref().or(r.actor_id.as_deref()).unwrap_or(&r.actor_type)) }
+                        td {
+                            @if r.actor_type == "link" { span.badge { "share link" } " " }
+                            @if r.actor_type == "token" { span.badge { "token" } " " }
+                            (r.actor_label.as_deref().or(r.actor_id.as_deref()).unwrap_or(&r.actor_type))
+                        }
                         td { code { (r.action) } }
                         td {
                             @if r.outcome == "ok" { span.badge.ok { "ok" } } @else { span.badge.warn { (r.outcome) } }
                         }
-                        td { @if let (Some(t), Some(id)) = (&r.target_type, &r.target_id) { (t) br; code.id { (id) } } }
-                        td.detail { @if r.detail != "{}" { code { (r.detail) } } }
+                        td {
+                            @if let (Some(t), Some(id)) = (&r.target_type, &r.target_id) {
+                                @match names.get(id) {
+                                    Some(n) => { (n) br; span.muted { (t.replace('_', " ")) } },
+                                    None => { (t.replace('_', " ")) br; code.id { (id) } },
+                                }
+                            }
+                        }
+                        td.detail {
+                            @if r.detail != "{}" {
+                                details { summary { "details" } code { (r.detail) } }
+                            }
+                        }
                         td.nowrap { (r.ip.as_deref().unwrap_or("")) }
                     }
                 }

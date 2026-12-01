@@ -252,3 +252,53 @@ mod hex_opt {
         Option::<String>::deserialize(d)?.map(|h| hex::decode(h).map_err(serde::de::Error::custom)).transpose()
     }
 }
+
+/// Human names for the targets of a page of events: report titles, emails, space
+/// names, link labels. Missing or deleted targets are simply left out.
+pub async fn target_names(
+    pool: &sqlx::SqlitePool,
+    rows: &[Row],
+) -> sqlx::Result<std::collections::HashMap<String, String>> {
+    let mut names = std::collections::HashMap::new();
+    for r in rows {
+        let (Some(kind), Some(id)) = (r.target_type.as_deref(), r.target_id.as_deref()) else { continue };
+        if names.contains_key(id) {
+            continue;
+        }
+        let name: Option<String> = match kind {
+            "report" => {
+                sqlx::query_scalar("SELECT title FROM reports WHERE id = ?").bind(id).fetch_optional(pool).await?
+            }
+            "version" => {
+                sqlx::query_scalar(
+                    "SELECT r.title || ', version of ' || strftime('%Y-%m-%d %H:%M', v.created_at, 'unixepoch') \
+                 FROM versions v JOIN reports r ON r.id = v.report_id WHERE v.id = ?",
+                )
+                .bind(id)
+                .fetch_optional(pool)
+                .await?
+            }
+            "user" => {
+                sqlx::query_scalar(
+                    "SELECT COALESCE(display_name || ' <' || email || '>', email) FROM users WHERE id = ?",
+                )
+                .bind(id)
+                .fetch_optional(pool)
+                .await?
+            }
+            "space" => sqlx::query_scalar("SELECT name FROM spaces WHERE id = ?").bind(id).fetch_optional(pool).await?,
+            "org" => sqlx::query_scalar("SELECT name FROM orgs WHERE id = ?").bind(id).fetch_optional(pool).await?,
+            "share_link" => {
+                sqlx::query_scalar("SELECT label FROM share_links WHERE id = ?").bind(id).fetch_optional(pool).await?
+            }
+            "token" => {
+                sqlx::query_scalar("SELECT name FROM api_tokens WHERE id = ?").bind(id).fetch_optional(pool).await?
+            }
+            _ => None,
+        };
+        if let Some(n) = name {
+            names.insert(id.to_string(), n);
+        }
+    }
+    Ok(names)
+}
