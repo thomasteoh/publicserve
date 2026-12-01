@@ -29,6 +29,9 @@ pub fn routes() -> Router<AppState> {
         .route("/o/{org}/members/{user_id}/role", post(set_role))
         .route("/o/{org}/members/{user_id}/remove", post(remove_member))
         .route("/o/{org}/settings", get(settings_page).post(save_settings))
+        .route("/o/{org}/settings/sharing", post(save_sharing))
+        .route("/o/{org}/settings/revoke-grants", post(revoke_all_grants))
+        .route("/o/{org}/settings/revoke-links", post(revoke_all_links))
         .route("/o/{org}/audit", get(audit_page))
         .route("/o/{org}/audit.jsonl", get(audit_export))
 }
@@ -461,6 +464,8 @@ async fn settings_page(
     org.require_admin()?;
     let hosts = content_hosts(&state.db.r, &org.id).await?;
     let global = &state.cfg.content_allowed_hosts;
+    let sh = sharing(&state.db.r, &org.id).await?;
+    let (live_grants, live_links) = live_shares(&state.db.r, &org.id).await?;
     Ok(ui::page(
         "Settings",
         Some(&user),
@@ -482,6 +487,40 @@ async fn settings_page(
                     label for="hosts" { "One https origin per line" }
                     textarea #hosts name="content_hosts" rows="5" placeholder="https://cdn.plot.ly" { (hosts.join("\n")) }
                     button type="submit" { "Save" }
+                }
+            }
+            div.card {
+                h2 { "Sharing" }
+                p.muted {
+                    "Sharing widens access, so it's off until you turn it on. Space managers and org admins do the sharing. "
+                    "Turning an option off stops new shares; existing ones keep working until they expire or you revoke them below."
+                }
+                form.stack method="post" action={ "/o/" (org.slug) "/settings/sharing" } {
+                    (ui::csrf(&user))
+                    label { input type="checkbox" name="external_sharing" value="1" checked[sh.external_sharing]; " Allow sharing a report with people outside the organisation" }
+                    label for="domains" { "Limit outside people to these email domains (blank for any)" }
+                    input #domains type="text" name="external_domains" value=(sh.external_domains) placeholder="partner.com, gov.au";
+                    label { input type="checkbox" name="share_links" value="1" checked[sh.share_links]; " Allow share links" }
+                    label for="maxdays" { "Longest a share link can last, in days" }
+                    input #maxdays type="number" name="link_max_days" min="1" max="365" value=(sh.link_max_days);
+                    label { input type="checkbox" name="link_passcode_required" value="1" checked[sh.link_passcode_required]; " Require a passcode on every share link" }
+                    button type="submit" { "Save sharing settings" }
+                }
+                @if live_grants > 0 || live_links > 0 {
+                    h2 { "Live shares" }
+                    p { (live_grants) " people outside a report's space have access through a grant. " (live_links) " share links are live." }
+                    @if live_grants > 0 {
+                        form method="post" action={ "/o/" (org.slug) "/settings/revoke-grants" } {
+                            (ui::csrf(&user))
+                            button.danger type="submit" { "Revoke every grant" }
+                        }
+                    }
+                    @if live_links > 0 {
+                        form method="post" action={ "/o/" (org.slug) "/settings/revoke-links" } {
+                            (ui::csrf(&user))
+                            button.danger type="submit" { "Revoke every share link" }
+                        }
+                    }
                 }
             }
         },
@@ -523,6 +562,200 @@ async fn save_settings(
         Event::ok(&org.id, "org.settings_changed").target("org", &org.id).detail(json!({
             "setting": "content_hosts", "from": old, "to": new,
         })),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Redirect::to(&format!("/o/{}/settings", org.slug)).into_response())
+}
+
+// --- Sharing policy ----------------------------------------------------------
+
+#[derive(Debug, Clone, serde::Serialize, sqlx::FromRow)]
+pub struct Sharing {
+    pub external_sharing: bool,
+    pub external_domains: String,
+    pub share_links: bool,
+    pub link_max_days: i64,
+    pub link_passcode_required: bool,
+}
+
+impl Default for Sharing {
+    fn default() -> Self {
+        Sharing {
+            external_sharing: false,
+            external_domains: String::new(),
+            share_links: false,
+            link_max_days: 30,
+            link_passcode_required: false,
+        }
+    }
+}
+
+impl Sharing {
+    /// Whether an outside person with this email may be granted access.
+    pub fn domain_allowed(&self, email: &str) -> bool {
+        let domains: Vec<&str> = self.external_domains.split_whitespace().collect();
+        domains.is_empty() || email.rsplit_once('@').is_some_and(|(_, d)| domains.contains(&d))
+    }
+}
+
+pub async fn sharing(pool: &sqlx::SqlitePool, org_id: &str) -> sqlx::Result<Sharing> {
+    Ok(sqlx::query_as(
+        "SELECT external_sharing, external_domains, share_links, link_max_days, link_passcode_required \
+         FROM org_settings WHERE org_id = ?",
+    )
+    .bind(org_id)
+    .fetch_optional(pool)
+    .await?
+    .unwrap_or_default())
+}
+
+/// Grants to people outside the report's space, and unexpired unrevoked links.
+async fn live_shares(pool: &sqlx::SqlitePool, org_id: &str) -> sqlx::Result<(i64, i64)> {
+    let grants = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM report_grants g JOIN reports r ON r.id = g.report_id \
+         WHERE r.org_id = ? AND (g.expires_at IS NULL OR g.expires_at > unixepoch())",
+    )
+    .bind(org_id)
+    .fetch_one(pool)
+    .await?;
+    let links = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM share_links WHERE org_id = ? AND revoked_at IS NULL AND expires_at > unixepoch()",
+    )
+    .bind(org_id)
+    .fetch_one(pool)
+    .await?;
+    Ok((grants, links))
+}
+
+#[derive(Deserialize)]
+struct SharingForm {
+    #[serde(rename = "_csrf")]
+    csrf: String,
+    external_sharing: Option<String>,
+    external_domains: String,
+    share_links: Option<String>,
+    link_max_days: i64,
+    link_passcode_required: Option<String>,
+}
+
+pub fn parse_domains(raw: &str) -> AppResult<String> {
+    let mut out: Vec<String> = Vec::new();
+    for d in
+        raw.split([',', ' ', '\n']).map(|d| d.trim().trim_start_matches('@').to_lowercase()).filter(|d| !d.is_empty())
+    {
+        let ok = d.contains('.')
+            && !d.starts_with('.')
+            && !d.ends_with('.')
+            && d.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+        if !ok {
+            return Err(bad(format!("{d} isn't a domain name.")));
+        }
+        if !out.contains(&d) {
+            out.push(d);
+        }
+    }
+    Ok(out.join(" "))
+}
+
+async fn save_sharing(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    client: Client,
+    Path(slug): Path<String>,
+    Form(f): Form<SharingForm>,
+) -> AppResult<Response> {
+    let org = org_ctx(&state.db.r, &user.id, &slug).await?;
+    org.require_admin()?;
+    user.check_csrf(&f.csrf)?;
+    if !(1..=365).contains(&f.link_max_days) {
+        return Err(bad("Share links can last between 1 and 365 days."));
+    }
+    let new = Sharing {
+        external_sharing: f.external_sharing.is_some(),
+        external_domains: parse_domains(&f.external_domains)?,
+        share_links: f.share_links.is_some(),
+        link_max_days: f.link_max_days,
+        link_passcode_required: f.link_passcode_required.is_some(),
+    };
+    let old = sharing(&state.db.r, &org.id).await?;
+    let mut tx = state.db.w.begin().await?;
+    sqlx::query(
+        "INSERT INTO org_settings (org_id, external_sharing, external_domains, share_links, link_max_days, link_passcode_required) \
+         VALUES (?,?,?,?,?,?) ON CONFLICT (org_id) DO UPDATE SET external_sharing = excluded.external_sharing, \
+         external_domains = excluded.external_domains, share_links = excluded.share_links, \
+         link_max_days = excluded.link_max_days, link_passcode_required = excluded.link_passcode_required",
+    )
+    .bind(&org.id)
+    .bind(new.external_sharing)
+    .bind(&new.external_domains)
+    .bind(new.share_links)
+    .bind(new.link_max_days)
+    .bind(new.link_passcode_required)
+    .execute(&mut *tx)
+    .await?;
+    audit::append(
+        &mut tx,
+        &state.keys,
+        &user.actor(&client),
+        Event::ok(&org.id, "org.settings_changed")
+            .target("org", &org.id)
+            .detail(json!({"setting": "sharing", "from": old, "to": new})),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Redirect::to(&format!("/o/{}/settings", org.slug)).into_response())
+}
+
+async fn revoke_all_grants(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    client: Client,
+    Path(slug): Path<String>,
+    Form(f): Form<CsrfForm>,
+) -> AppResult<Response> {
+    let org = org_ctx(&state.db.r, &user.id, &slug).await?;
+    org.require_admin()?;
+    user.check_csrf(&f.csrf)?;
+    let mut tx = state.db.w.begin().await?;
+    let n = sqlx::query("DELETE FROM report_grants WHERE report_id IN (SELECT id FROM reports WHERE org_id = ?)")
+        .bind(&org.id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    audit::append(
+        &mut tx,
+        &state.keys,
+        &user.actor(&client),
+        Event::ok(&org.id, "share.all_grants_revoked").detail(json!({"count": n})),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Redirect::to(&format!("/o/{}/settings", org.slug)).into_response())
+}
+
+async fn revoke_all_links(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    client: Client,
+    Path(slug): Path<String>,
+    Form(f): Form<CsrfForm>,
+) -> AppResult<Response> {
+    let org = org_ctx(&state.db.r, &user.id, &slug).await?;
+    org.require_admin()?;
+    user.check_csrf(&f.csrf)?;
+    let mut tx = state.db.w.begin().await?;
+    let n = sqlx::query("UPDATE share_links SET revoked_at = ? WHERE org_id = ? AND revoked_at IS NULL")
+        .bind(now())
+        .bind(&org.id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    audit::append(
+        &mut tx,
+        &state.keys,
+        &user.actor(&client),
+        Event::ok(&org.id, "share.all_links_revoked").detail(json!({"count": n})),
     )
     .await?;
     tx.commit().await?;

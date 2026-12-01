@@ -120,6 +120,29 @@ with zipfile.ZipFile(dest, 'w', zipfile.ZIP_DEFLATED) as z:
   expect('fetch of a sibling JSON file', m.fetch_json, 'ok');
   expect('cookie', m.cookie, 'blocked');
 
+  console.log('Hostile report through a share link, no session');
+  await ada.goto(BASE + '/o/acme/settings');
+  await ada.check('input[name=share_links]');
+  await ada.click('button:has-text("Save sharing settings")');
+  await ada.goto(BASE + '/o/acme/s/finance/r/probe');
+  await ada.click('summary');
+  await ada.fill('form[action$="/links"] input[name=label]', 'Probe link');
+  await ada.click('button:has-text("Create link")');
+  const linkUrl = (await ada.locator('pre').first().innerText()).trim();
+  expect('link URL issued', linkUrl, v => v.includes('/l/'));
+  const anon = await (await browser.newContext()).newPage();
+  const resp = await anon.goto(linkUrl);
+  expect('link page is noindex', resp.headers()['x-robots-tag'], 'noindex, nofollow');
+  const frame = anon.frameLocator('iframe.report');
+  for (const id of ['script', 'cookie', 'storage', 'origin', 'exfil', 'fetch_account']) await frame.locator('#' + id).waitFor({ timeout: 10000 });
+  const l = {};
+  for (const id of ['script', 'cookie', 'storage', 'origin', 'exfil', 'fetch_account']) l[id] = (await frame.locator('#' + id).innerText()).replace(/^[^:]+:\s*/, '');
+  expect('script runs via link', l.script, 'ran');
+  expect('cookie via link', l.cookie, v => v.startsWith('blocked'));
+  expect('origin via link', l.origin, 'null');
+  expect('request to another site via link', l.exfil, v => v.startsWith('blocked'));
+  await anon.screenshot({ path: path.join(OUT, 'link.png') });
+
   const cookies = await ctx.cookies();
   expect('session cookie is HttpOnly', String(cookies.filter(c => c.name.includes('session')).every(c => c.httpOnly)), 'true');
   await browser.close();

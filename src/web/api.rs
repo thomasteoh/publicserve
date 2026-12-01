@@ -151,6 +151,8 @@ async fn api_publish(
             filename: None,
             entrypoint: header_str(&headers, "x-publicserve-entrypoint").map(str::to_string),
             promote,
+            notify: matches!(header_str(&headers, "x-publicserve-notify"), Some("true" | "1" | "yes"))
+                .then(|| header_str(&headers, "x-publicserve-message").unwrap_or("").chars().take(1000).collect()),
         },
     )
     .await?;

@@ -2,6 +2,24 @@
 
 PublicServe follows semantic versioning. Database migrations run on start-up and only move forward, so upgrading is safe and downgrading isn't: restore a backup instead. Until 1.0, minor versions may change configuration; the notes say when.
 
+## 0.2.0
+
+Sharing and notifications. Everything new is off until an org admin turns it on under Settings → Sharing; no configuration changes for operators.
+
+### Sharing
+- Share one report with a named person, inside or (if allowed) outside the organisation, with an optional expiry. They see it under *Shared with you*.
+- Expiring share links with optional passcode (Argon2id, rate limited), view limit, and pinning to one version. Link views run in the same sandbox and are audited against the link.
+- Org policy: outside sharing, allowed email domains, share links, longest link lifetime, required passcodes. Revoke every grant or link from settings.
+- Managers and org admins share; publishers can't.
+
+### Notifications
+- Follow a report or a space and get an email when a version becomes current.
+- "Email everyone who can read it" on publish, with an optional message. Also `X-PublicServe-Notify` and `X-PublicServe-Message` on the API, and `notify`/`message` inputs on the GitHub Action.
+- Emails are queued with the publish, checked for access when sent, and carry a link, never content.
+
+### Fixes
+- A withdrawn version can no longer be made current.
+
 ## 0.1.0
 
 First release.

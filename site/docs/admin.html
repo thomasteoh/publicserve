@@ -68,7 +68,7 @@
 <h3>Spaces</h3>
 <p>Spaces are closed: only people you add, and org admins, know a space exists. Add org members to a space with one of three roles.</p>
 <table>
-  <tr><th>Space role</th><th>Read</th><th>Publish and promote</th><th>Rename, change slug, withdraw, archive</th><th>Manage members</th></tr>
+  <tr><th>Space role</th><th>Read</th><th>Publish and promote</th><th>Rename, change slug, withdraw, archive</th><th>Manage members, share</th></tr>
   <tr><td>reader</td><td>✓</td><td></td><td></td><td></td></tr>
   <tr><td>publisher</td><td>✓</td><td>✓</td><td>rename only</td><td></td></tr>
   <tr><td>manager</td><td>✓</td><td>✓</td><td>✓</td><td>✓</td></tr>
@@ -80,6 +80,24 @@
 
 <h3>Settings: hosts report content may load from</h3>
 <p>By default, reports can't load anything from other websites. That stops a report sending what it can see somewhere else, and stops a CDN learning who reads which report. If your reports load libraries from a CDN, list its origin here, one per line, such as <code>https://cdn.plot.ly</code>. Reports can also send requests to listed hosts, so keep the list short. Self-contained reports need nothing.</p>
+
+<h3>Sharing</h3>
+<p>Sharing gives access to a single report without adding someone to its space. Managers and org admins share from the report's versions panel. Publishers can't share, because granting access is a different act from publishing.</p>
+<p>Two kinds:</p>
+<ul>
+  <li><strong>Share with a person.</strong> Name them by email, with an optional expiry. They sign in like anyone else and see the report under <em>Shared with you</em>. Archiving the report or revoking the share ends their access on their next request.</li>
+  <li><strong>Share link.</strong> Anyone holding the link can read the report until it expires. Links can have a passcode, a view limit, and can be pinned to the current version. A view is recorded against the link and the reader's IP address, not a person, so prefer sharing with a person when you need to know who read it.</li>
+</ul>
+<p>Both are off until you turn them on under <strong>Settings → Sharing</strong>:</p>
+<table>
+  <tr><th>Setting</th><th>Default</th></tr>
+  <tr><td>Allow sharing with people outside the organisation</td><td>off. Org members can always be shared with</td></tr>
+  <tr><td>Limit outside people to these email domains</td><td>any domain</td></tr>
+  <tr><td>Allow share links</td><td>off</td></tr>
+  <tr><td>Longest a share link can last</td><td>30 days, at most 365</td></tr>
+  <tr><td>Require a passcode on every link</td><td>off</td></tr>
+</table>
+<p>Turning a setting off stops new shares but leaves existing ones working, so it doesn't break a review in progress. The settings page shows how many shares are live, with buttons to revoke every grant or every link at once.</p>
 
 <h3>The audit log</h3>
 <p>Every sign-in to your org, membership change, publish, setting change and report view is recorded, chained to the event before it with an HMAC. Export it as JSON Lines from the audit page. Reading and exporting the log are recorded too. The full list of events is in <a href="https://github.com/thomasteoh/publicserve/blob/main/docs/audit-events.md">audit-events.md</a>.</p>
