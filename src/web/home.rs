@@ -22,13 +22,40 @@ pub async fn index(State(state): State<AppState>, user: CurrentUser) -> AppResul
     .bind(&user.id)
     .fetch_all(&state.db.r)
     .await?;
+    // Reports shared directly, outside any space the user belongs to.
+    let shared: Vec<(String, String, String, Option<i64>)> = sqlx::query_as(
+        "SELECT r.id, r.title, o.name, g.expires_at FROM report_grants g \
+         JOIN reports r ON r.id = g.report_id AND r.archived_at IS NULL \
+         JOIN orgs o ON o.id = r.org_id AND o.status = 'active' \
+         WHERE g.user_id = ? AND (g.expires_at IS NULL OR g.expires_at > unixepoch()) \
+           AND NOT EXISTS (SELECT 1 FROM org_members m WHERE m.org_id = r.org_id AND m.user_id = g.user_id \
+                AND (m.role = 'admin' OR EXISTS (SELECT 1 FROM space_members sm WHERE sm.space_id = r.space_id AND sm.user_id = g.user_id))) \
+         ORDER BY g.created_at DESC",
+    )
+    .bind(&user.id)
+    .fetch_all(&state.db.r)
+    .await?;
 
     Ok(ui::page(
         "Home",
         Some(&user),
         html! {
-            h1 { "Organisations" }
-            @if orgs.is_empty() {
+            @if !shared.is_empty() {
+                h1 { "Shared with you" }
+                table {
+                    tr { th { "Report" } th { "From" } th { "Access until" } }
+                    @for (id, title, org, exp) in &shared {
+                        tr {
+                            td { a href={ "/r/" (id) } { (title) } }
+                            td { (org) }
+                            td { (exp.map(ui::fmt_time).unwrap_or_else(|| "no expiry".into())) }
+                        }
+                    }
+                }
+                @if orgs.is_empty() { p.muted { "You're not a member of any organisation; you can read only what's been shared with you." } }
+            }
+            @if !orgs.is_empty() || shared.is_empty() { h1 { "Organisations" } }
+            @if orgs.is_empty() && shared.is_empty() {
                 div.card {
                     p { "You're not a member of any organisation yet." }
                     @if user.is_platform_admin {
@@ -37,7 +64,7 @@ pub async fn index(State(state): State<AppState>, user: CurrentUser) -> AppResul
                         p.muted { "Ask an organisation admin to add you." }
                     }
                 }
-            } @else {
+            } @else if !orgs.is_empty() {
                 table {
                     tr { th { "Organisation" } th { "Your role" } th { "" } }
                     @for (slug, name, role, status) in &orgs {

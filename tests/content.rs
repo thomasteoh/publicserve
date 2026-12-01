@@ -556,3 +556,321 @@ async fn api_response_includes_the_viewer_url_and_requests_have_ids() {
     assert!(url.starts_with(&format!("{BASE}/o/acme/s/finance/r/nightly?v=")), "{url}");
     assert!(r.header("x-request-id").is_some());
 }
+
+// --- Phase 4: sharing and notifications ---------------------------------------
+
+async fn set_sharing(
+    t: &TestApp,
+    ada: &mut Browser,
+    external: bool,
+    domains: &str,
+    links: bool,
+    passcode_required: bool,
+) {
+    let csrf = t.csrf(ada).await;
+    let mut form = vec![("_csrf", csrf.as_str()), ("external_domains", domains), ("link_max_days", "30")];
+    if external {
+        form.push(("external_sharing", "1"));
+    }
+    if links {
+        form.push(("share_links", "1"));
+    }
+    if passcode_required {
+        form.push(("link_passcode_required", "1"));
+    }
+    let r = t.post(ada, "/o/acme/settings/sharing", &form).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text());
+}
+
+async fn report_id(t: &TestApp, slug: &str) -> String {
+    sqlx::query_scalar("SELECT id FROM reports WHERE slug = ?").bind(slug).fetch_one(&t.state.db.r).await.unwrap()
+}
+
+/// Creates a link and returns its /l/ path.
+async fn make_link(t: &TestApp, ada: &mut Browser, extra: &[(&str, &str)]) -> String {
+    let csrf = t.csrf(ada).await;
+    let mut form = vec![("_csrf", csrf.as_str()), ("label", "Board"), ("days", "7")];
+    form.extend_from_slice(extra);
+    let r = t.post(ada, "/o/acme/s/finance/r/q3/links", &form).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let page = r.text();
+    let start = page.find("/l/").expect("link on page");
+    page[start..].split('<').next().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn outside_people_need_policy_and_get_only_that_report() {
+    let t = TestApp::new().await;
+    let mut w = world(&t).await;
+    publish_html(&t, &mut w.carol).await;
+    let csrf = t.csrf(&mut w.ada).await;
+    let grant = |email: &'static str| [("_csrf", csrf.clone()), ("email", email.to_string()), ("days", String::new())];
+
+    let f = grant("dee@partner.test");
+    let r = t
+        .post(&mut w.ada, "/o/acme/s/finance/r/q3/grants", &f.iter().map(|(a, b)| (*a, b.as_str())).collect::<Vec<_>>())
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "sharing is off by default");
+
+    set_sharing(&t, &mut w.ada, true, "partner.test", false, false).await;
+    let f = grant("x@elsewhere.test");
+    let r = t
+        .post(&mut w.ada, "/o/acme/s/finance/r/q3/grants", &f.iter().map(|(a, b)| (*a, b.as_str())).collect::<Vec<_>>())
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "domain not allowed");
+
+    let csrf = t.csrf(&mut w.ada).await;
+    let r = t
+        .post(
+            &mut w.ada,
+            "/o/acme/s/finance/r/q3/grants",
+            &[("_csrf", &csrf), ("email", "dee@partner.test"), ("days", "")],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text());
+    let mail = t.last_mail_to("dee@partner.test").unwrap();
+    assert!(!mail.body.contains("Q3"), "grant emails don't carry the title");
+
+    let mut dee = t.login("dee@partner.test").await;
+    let home = t.get(&mut dee, "/").await.text();
+    assert!(home.contains("Shared with you") && home.contains("Q3 board pack"));
+    let rid = report_id(&t, "q3").await;
+    let page = t.get(&mut dee, &format!("/r/{rid}")).await.text();
+    let src = iframe_src(&page);
+    assert_eq!(t.get(&mut Browser::default(), &src).await.text(), REPORT);
+    assert_eq!(t.get(&mut dee, "/o/acme/s/finance").await.status, StatusCode::NOT_FOUND);
+    assert_eq!(t.get(&mut dee, "/o/acme").await.status, StatusCode::NOT_FOUND);
+
+    // Archiving the report closes grant access; revoking ends it.
+    let dee_id: String = sqlx::query_scalar("SELECT id FROM users WHERE email = 'dee@partner.test'")
+        .fetch_one(&t.state.db.r)
+        .await
+        .unwrap();
+    let csrf = t.csrf(&mut w.ada).await;
+    let r = t.post(&mut w.ada, &format!("/o/acme/s/finance/r/q3/grants/{dee_id}/revoke"), &[("_csrf", &csrf)]).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    assert_eq!(t.get(&mut Browser::default(), &src).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(t.get(&mut dee, &format!("/r/{rid}")).await.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn grants_expire_and_stop_at_archive_and_publishers_cannot_grant() {
+    let t = TestApp::new().await;
+    let mut w = world(&t).await;
+    publish_html(&t, &mut w.carol).await;
+    // Org members outside the space can be granted without external sharing.
+    let csrf = t.csrf(&mut w.ada).await;
+    t.post(&mut w.ada, "/o/acme/members", &[("_csrf", &csrf), ("email", "eve@acme.test"), ("role", "member")]).await;
+    let r = t
+        .post(
+            &mut w.ada,
+            "/o/acme/s/finance/r/q3/grants",
+            &[("_csrf", &csrf), ("email", "eve@acme.test"), ("days", "3")],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text());
+    let mut eve = t.login("eve@acme.test").await;
+    let rid = report_id(&t, "q3").await;
+    assert_eq!(t.get(&mut eve, &format!("/r/{rid}")).await.status, StatusCode::OK);
+
+    sqlx::query("UPDATE report_grants SET expires_at = unixepoch() - 1").execute(&t.state.db.w).await.unwrap();
+    assert_eq!(t.get(&mut eve, &format!("/r/{rid}")).await.status, StatusCode::NOT_FOUND, "expired");
+    sqlx::query("UPDATE report_grants SET expires_at = NULL").execute(&t.state.db.w).await.unwrap();
+    t.post(&mut w.ada, "/o/acme/s/finance/r/q3/archive", &[("_csrf", &csrf)]).await;
+    assert_eq!(t.get(&mut eve, &format!("/r/{rid}")).await.status, StatusCode::NOT_FOUND, "archived");
+
+    let csrf = t.csrf(&mut w.carol).await;
+    let r = t
+        .post(
+            &mut w.carol,
+            "/o/acme/s/finance/r/q3/grants",
+            &[("_csrf", &csrf), ("email", "bob@acme.test"), ("days", "")],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "publishers can't share");
+}
+
+#[tokio::test]
+async fn share_links_count_views_and_stop() {
+    let t = TestApp::new().await;
+    let mut w = world(&t).await;
+    publish_html(&t, &mut w.carol).await;
+    let csrf = t.csrf(&mut w.ada).await;
+    let r =
+        t.post(&mut w.ada, "/o/acme/s/finance/r/q3/links", &[("_csrf", &csrf), ("label", "x"), ("days", "7")]).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "links are off by default");
+    set_sharing(&t, &mut w.ada, false, "", true, false).await;
+    let link = make_link(&t, &mut w.ada, &[("max_views", "2")]).await;
+
+    let mut anon = Browser::default();
+    let page = t.get(&mut anon, &link).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert_eq!(page.header("x-robots-tag"), Some("noindex, nofollow"));
+    let src = iframe_src(&page.text());
+    assert!(src.starts_with("/c/L"), "{src}");
+    let first = t.get(&mut anon, &src).await;
+    assert_eq!(first.text(), REPORT);
+    assert_eq!(t.get(&mut anon, &src).await.status, StatusCode::OK);
+    assert_eq!(t.get(&mut anon, &src).await.status, StatusCode::GONE, "third view is over the limit");
+    assert_eq!(t.get(&mut anon, &link).await.status, StatusCode::NOT_FOUND);
+
+    let actors: Vec<String> = sqlx::query_scalar("SELECT actor_type FROM audit_events WHERE action = 'content.view'")
+        .fetch_all(&t.state.db.r)
+        .await
+        .unwrap();
+    assert_eq!(actors, ["link", "link"]);
+    // A tampered token is a dead link, not an error.
+    let bad = format!("{}x", link);
+    assert_eq!(t.get(&mut anon, &bad).await.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn passcode_links_and_revocation() {
+    let t = TestApp::new().await;
+    let mut w = world(&t).await;
+    publish_html(&t, &mut w.carol).await;
+    set_sharing(&t, &mut w.ada, false, "", true, true).await;
+    let csrf = t.csrf(&mut w.ada).await;
+    let r =
+        t.post(&mut w.ada, "/o/acme/s/finance/r/q3/links", &[("_csrf", &csrf), ("label", "x"), ("days", "7")]).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "passcode required by policy");
+    let link = make_link(&t, &mut w.ada, &[("passcode", "blue-heron")]).await;
+
+    let mut anon = Browser::default();
+    let r = t.get(&mut anon, &link).await;
+    assert!(r.text().contains("Passcode needed") && !r.text().contains("/c/"));
+    let r = t.post(&mut anon, &link, &[("passcode", "wrong")]).await;
+    assert!(r.text().contains("didn't work"));
+    let r = t.post(&mut anon, &link, &[("passcode", "blue-heron")]).await;
+    let src = iframe_src(&r.text());
+    assert_eq!(t.get(&mut anon, &src).await.status, StatusCode::OK);
+    for _ in 0..3 {
+        t.post(&mut anon, &link, &[("passcode", "nope")]).await;
+    }
+    assert_eq!(t.post(&mut anon, &link, &[("passcode", "blue-heron")]).await.status, StatusCode::TOO_MANY_REQUESTS);
+
+    let link_id: String = sqlx::query_scalar("SELECT id FROM share_links").fetch_one(&t.state.db.r).await.unwrap();
+    let r = t.post(&mut w.ada, &format!("/o/acme/s/finance/r/q3/links/{link_id}/revoke"), &[("_csrf", &csrf)]).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    assert_eq!(t.get(&mut anon, &src).await.status, StatusCode::NOT_FOUND, "revocation is immediate");
+}
+
+#[tokio::test]
+async fn pinned_links_keep_their_version_and_others_follow_current() {
+    let t = TestApp::new().await;
+    let mut w = world(&t).await;
+    publish_html(&t, &mut w.carol).await;
+    set_sharing(&t, &mut w.ada, false, "", true, false).await;
+    let pinned = make_link(&t, &mut w.ada, &[("pin", "1")]).await;
+    let follows = make_link(&t, &mut w.ada, &[]).await;
+    let csrf = t.csrf(&mut w.carol).await;
+    upload(
+        &t,
+        &mut w.carol,
+        "/o/acme/s/finance/r/q3/versions",
+        &[("_csrf", &csrf), ("promote", "1")],
+        ("q.html", b"<p>v2"),
+    )
+    .await;
+    let mut anon = Browser::default();
+    let src = iframe_src(&t.get(&mut anon, &pinned).await.text());
+    assert_eq!(t.get(&mut anon, &src).await.text(), REPORT);
+    let src = iframe_src(&t.get(&mut anon, &follows).await.text());
+    assert_eq!(t.get(&mut anon, &src).await.text(), "<p>v2");
+}
+
+#[tokio::test]
+async fn revoke_all_from_settings() {
+    let t = TestApp::new().await;
+    let mut w = world(&t).await;
+    publish_html(&t, &mut w.carol).await;
+    set_sharing(&t, &mut w.ada, true, "", true, false).await;
+    let link = make_link(&t, &mut w.ada, &[]).await;
+    let csrf = t.csrf(&mut w.ada).await;
+    t.post(
+        &mut w.ada,
+        "/o/acme/s/finance/r/q3/grants",
+        &[("_csrf", &csrf), ("email", "dee@partner.test"), ("days", "")],
+    )
+    .await;
+    assert!(t.get(&mut w.ada, "/o/acme/settings").await.text().contains("Live shares"));
+    t.post(&mut w.ada, "/o/acme/settings/revoke-grants", &[("_csrf", &csrf)]).await;
+    t.post(&mut w.ada, "/o/acme/settings/revoke-links", &[("_csrf", &csrf)]).await;
+    assert_eq!(q_i64(&t, "SELECT COUNT(*) FROM report_grants").await, 0);
+    assert_eq!(t.get(&mut Browser::default(), &link).await.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn followers_and_notify_all_get_emails_checked_at_send_time() {
+    let t = TestApp::new().await;
+    let mut w = world(&t).await;
+    publish_html(&t, &mut w.carol).await;
+    let rid = report_id(&t, "q3").await;
+    let csrf = t.csrf(&mut w.bob).await;
+    let r = t.post(&mut w.bob, &format!("/subscriptions/report/{rid}"), &[("_csrf", &csrf), ("next", "/")]).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+
+    // A promoted version emails the follower, not the publisher.
+    let csrf = t.csrf(&mut w.carol).await;
+    upload(
+        &t,
+        &mut w.carol,
+        "/o/acme/s/finance/r/q3/versions",
+        &[("_csrf", &csrf), ("promote", "1")],
+        ("q.html", b"<p>v2"),
+    )
+    .await;
+    let before = t.mail_count();
+    publicserve::jobs::run(&t.state, "notify").await.unwrap();
+    let mail = t.last_mail_to("bob@acme.test").unwrap();
+    assert!(mail.subject.contains("Q3 board pack"));
+    assert!(mail.body.contains(&format!("/r/{rid}")));
+    assert!(t.last_mail_to("carol@acme.test").map(|m| !m.subject.starts_with("Updated")).unwrap_or(true));
+    assert_eq!(t.mail_count(), before + 1);
+
+    // Notify everyone: org admin and reader, with the message. Bob loses access
+    // before the job runs, so he's skipped.
+    upload(
+        &t,
+        &mut w.carol,
+        "/o/acme/s/finance/r/q3/versions",
+        &[("_csrf", &csrf), ("promote", "1"), ("notify", "1"), ("message", "Board meets Thursday")],
+        ("q.html", b"<p>v3"),
+    )
+    .await;
+    let bob_id: String = sqlx::query_scalar("SELECT id FROM users WHERE email = 'bob@acme.test'")
+        .fetch_one(&t.state.db.r)
+        .await
+        .unwrap();
+    let csrf_a = t.csrf(&mut w.ada).await;
+    t.post(&mut w.ada, &format!("/o/acme/s/finance/members/{bob_id}/remove"), &[("_csrf", &csrf_a)]).await;
+    let bob_before = t.mails.lock().unwrap().iter().filter(|m| m.to == "bob@acme.test").count();
+    publicserve::jobs::run(&t.state, "notify").await.unwrap();
+    let ada_mail = t.last_mail_to("ada@acme.test").unwrap();
+    assert!(ada_mail.body.contains("Board meets Thursday"));
+    let bob_after = t.mails.lock().unwrap().iter().filter(|m| m.to == "bob@acme.test").count();
+    assert_eq!(bob_before, bob_after, "no email after losing access");
+    let notified: i64 = q_i64(&t, "SELECT COUNT(*) FROM audit_events WHERE action = 'version.notified'").await;
+    assert_eq!(notified, 1);
+}
+
+#[tokio::test]
+async fn withdrawn_versions_cannot_be_promoted() {
+    let t = TestApp::new().await;
+    let mut w = world(&t).await;
+    publish_html(&t, &mut w.carol).await;
+    let v1 = q_str(&t, "SELECT id FROM versions").await;
+    let csrf = t.csrf(&mut w.carol).await;
+    upload(
+        &t,
+        &mut w.carol,
+        "/o/acme/s/finance/r/q3/versions",
+        &[("_csrf", &csrf), ("promote", "1")],
+        ("q.html", b"<p>v2"),
+    )
+    .await;
+    let csrf = t.csrf(&mut w.ada).await;
+    t.post(&mut w.ada, &format!("/o/acme/s/finance/r/q3/versions/{v1}/withdraw"), &[("_csrf", &csrf)]).await;
+    let r = t.post(&mut w.ada, &format!("/o/acme/s/finance/r/q3/versions/{v1}/promote"), &[("_csrf", &csrf)]).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+}

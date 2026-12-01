@@ -1,0 +1,62 @@
+<h1>Administer</h1>
+<p class="lead">Two kinds of admin. Platform admins run the instance and its organisations. Org admins run everything inside one organisation.</p>
+
+<h2>Platform admins</h2>
+<p>The first platform admin is the bootstrap address. Add others on the platform admin page. You can't remove yourself, so there's always at least one.</p>
+<h3>Create an organisation</h3>
+<p>Give it a name, a URL slug and the email of its first admin. They get an invitation email and become an org admin when they first sign in. An org must always have at least one admin, so you can't remove the last one; invite a replacement first.</p>
+<h3>What you can and can't see</h3>
+<p>You see each organisation's name, status, member count and admins. You can't see its spaces, reports, ordinary members or audit log. If you need to read an org's reports, ask one of its admins to add you as a member. That addition is recorded in the org's own audit log, so the org can see it happened.</p>
+<h3>Suspend an organisation</h3>
+<p>Suspending blocks its members from it and stops its tokens publishing. Nothing is deleted, and reactivating restores everything.</p>
+<h3>Disable a person</h3>
+<p>Look someone up by their exact email under <strong>Find a user</strong>. Disabling signs them out everywhere and blocks sign-in, while keeping their memberships for if you re-enable them. There's deliberately no list of every user on the instance.</p>
+<h3>Background jobs and the platform audit log</h3>
+<p>The platform admin page lists each background job's last run and result, with a button to run one now. The platform audit log records sign-ins, organisation changes and platform admin actions.</p>
+
+<h2>Org admins</h2>
+<h3>Members and roles</h3>
+<table>
+  <tr><th>Org role</th><th>Can</th></tr>
+  <tr><td>admin</td><td>Everything in the org: members, spaces, tokens, settings, audit log, and every space's content</td></tr>
+  <tr><td>member</td><td>See only the spaces they've been added to, with the role they have there</td></tr>
+  <tr><td>auditor</td><td>Read and export the audit log. Can't see spaces or content</td></tr>
+</table>
+<p>Adding someone sends them an invitation email. They accept by signing in. Removing a member takes away their space roles too and ends their access on their next request.</p>
+
+<h3>Spaces</h3>
+<p>Spaces are closed: only people you add, and org admins, know a space exists. Add org members to a space with one of three roles.</p>
+<table>
+  <tr><th>Space role</th><th>Read</th><th>Publish and promote</th><th>Rename, change slug, withdraw, archive</th><th>Manage members, share</th></tr>
+  <tr><td>reader</td><td>✓</td><td></td><td></td><td></td></tr>
+  <tr><td>publisher</td><td>✓</td><td>✓</td><td>rename only</td><td></td></tr>
+  <tr><td>manager</td><td>✓</td><td>✓</td><td>✓</td><td>✓</td></tr>
+</table>
+<p>Org admins can also rename a space, delete one once it's empty, and move a report to another space. Before a move, PublicServe lists who will gain and lose access.</p>
+
+<h3>Publish tokens</h3>
+<p>Tokens let CI publish without a person signing in. Each one belongs to one space, expires within a year, and can only publish: a stolen token can't read anything. The token is shown once, on the page where you create it. Revoke it from the same page; that takes effect on the next request.</p>
+
+<h3>Settings: hosts report content may load from</h3>
+<p>By default, reports can't load anything from other websites. That stops a report sending what it can see somewhere else, and stops a CDN learning who reads which report. If your reports load libraries from a CDN, list its origin here, one per line, such as <code>https://cdn.plot.ly</code>. Reports can also send requests to listed hosts, so keep the list short. Self-contained reports need nothing.</p>
+
+<h3>Sharing</h3>
+<p>Sharing gives access to a single report without adding someone to its space. Managers and org admins share from the report's versions panel. Publishers can't share, because granting access is a different act from publishing.</p>
+<p>Two kinds:</p>
+<ul>
+  <li><strong>Share with a person.</strong> Name them by email, with an optional expiry. They sign in like anyone else and see the report under <em>Shared with you</em>. Archiving the report or revoking the share ends their access on their next request.</li>
+  <li><strong>Share link.</strong> Anyone holding the link can read the report until it expires. Links can have a passcode, a view limit, and can be pinned to the current version. A view is recorded against the link and the reader's IP address, not a person, so prefer sharing with a person when you need to know who read it.</li>
+</ul>
+<p>Both are off until you turn them on under <strong>Settings → Sharing</strong>:</p>
+<table>
+  <tr><th>Setting</th><th>Default</th></tr>
+  <tr><td>Allow sharing with people outside the organisation</td><td>off. Org members can always be shared with</td></tr>
+  <tr><td>Limit outside people to these email domains</td><td>any domain</td></tr>
+  <tr><td>Allow share links</td><td>off</td></tr>
+  <tr><td>Longest a share link can last</td><td>30 days, at most 365</td></tr>
+  <tr><td>Require a passcode on every link</td><td>off</td></tr>
+</table>
+<p>Turning a setting off stops new shares but leaves existing ones working, so it doesn't break a review in progress. The settings page shows how many shares are live, with buttons to revoke every grant or every link at once.</p>
+
+<h3>The audit log</h3>
+<p>Every sign-in to your org, membership change, publish, setting change and report view is recorded, chained to the event before it with an HMAC. Export it as JSON Lines from the audit page. Reading and exporting the log are recorded too. The full list of events is in <a href="https://github.com/thomasteoh/publicserve/blob/main/docs/audit-events.md">audit-events.md</a>.</p>

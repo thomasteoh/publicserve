@@ -13,7 +13,7 @@ use crate::content::ingest::is_html;
 use crate::db::now;
 use crate::error::{AppError, AppResult};
 use crate::net::Client;
-use crate::perm::readable_version;
+use crate::perm::{ReadableVersion, readable_version};
 use crate::state::AppState;
 use crate::web::space::SANDBOX;
 
@@ -111,9 +111,35 @@ async fn serve_path(
     version: String,
     path: String,
 ) -> AppResult<Response> {
-    let user_id = state.keys.verify_cap(&cap, &version, now()).ok_or(AppError::NotFound)?;
-    // Re-check access on every request so revocation is immediate.
-    let v = readable_version(&state.db.r, &user_id, &version).await?.ok_or(AppError::NotFound)?;
+    let principal = state.keys.verify_cap(&cap, &version, now()).ok_or(AppError::NotFound)?;
+    // Re-check access on every request so revocation is immediate. User ids are
+    // ULIDs and never start with 'L', so the prefix marks a share link.
+    let (v, link) = match principal.strip_prefix('L') {
+        Some(link_id) => {
+            let link = crate::web::share::live_link(&state.db.r, link_id).await?.ok_or(AppError::NotFound)?;
+            if link.version() != Some(version.as_str()) {
+                return Err(AppError::NotFound);
+            }
+            let live: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM versions WHERE id = ? AND report_id = ? AND status = 'committed' AND withdrawn_at IS NULL)",
+            )
+            .bind(&version)
+            .bind(&link.report_id)
+            .fetch_one(&state.db.r)
+            .await?;
+            if !live {
+                return Err(AppError::NotFound);
+            }
+            let v = ReadableVersion {
+                org_id: link.org_id.clone(),
+                space_id: String::new(),
+                report_id: link.report_id.clone(),
+            };
+            (v, Some(link))
+        }
+        None => (readable_version(&state.db.r, &principal, &version).await?.ok_or(AppError::NotFound)?, None),
+    };
+    let user_id = principal;
 
     let path = if path.is_empty() || path.ends_with('/') { format!("{path}index.html") } else { path };
     let (storage_key, size): (String, i64) =
@@ -147,18 +173,45 @@ async fn serve_path(
     let html = is_html(&path);
     // Browsers don't range-request documents; logging partial reads would only add noise.
     if html && range.is_none() {
-        let email: Option<String> = sqlx::query_scalar("SELECT email FROM users WHERE id = ?")
-            .bind(&user_id)
-            .fetch_optional(&state.db.r)
-            .await?;
-        let actor = Actor {
-            kind: "user",
-            id: Some(user_id.clone()),
-            label: email,
-            ip: client.audit_ip.clone(),
-            user_agent: client.user_agent.clone(),
+        let actor = match &link {
+            Some(l) => Actor {
+                kind: "link",
+                id: Some(l.id.clone()),
+                label: Some(l.label.clone()),
+                ip: client.audit_ip.clone(),
+                user_agent: client.user_agent.clone(),
+            },
+            None => {
+                let email: Option<String> = sqlx::query_scalar("SELECT email FROM users WHERE id = ?")
+                    .bind(&user_id)
+                    .fetch_optional(&state.db.r)
+                    .await?;
+                Actor {
+                    kind: "user",
+                    id: Some(user_id.clone()),
+                    label: email,
+                    ip: client.audit_ip.clone(),
+                    user_agent: client.user_agent.clone(),
+                }
+            }
         };
         let mut tx = state.db.w.begin().await?;
+        if let Some(l) = &link {
+            // Count the view in the same transaction as its audit event. A link past
+            // its limit stops here; assets of a page already open still load.
+            let counted = sqlx::query(
+                "UPDATE share_links SET views = views + 1 WHERE id = ? AND revoked_at IS NULL \
+                 AND expires_at > unixepoch() AND (max_views IS NULL OR views < max_views)",
+            )
+            .bind(&l.id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if counted == 0 {
+                tx.rollback().await?;
+                return Ok((StatusCode::GONE, "This link has reached its view limit.").into_response());
+            }
+        }
         audit::append(
             &mut tx,
             &state.keys,
@@ -207,6 +260,9 @@ async fn serve_path(
     // cookies are never read here, so allowing cross-origin reads grants nothing new.
     h.insert("cross-origin-resource-policy", HeaderValue::from_static("cross-origin"));
     h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    if link.is_some() {
+        h.insert("x-robots-tag", HeaderValue::from_static("noindex, nofollow"));
+    }
     h.insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static(if html { "private, no-store" } else { "private, max-age=3600, immutable" }),

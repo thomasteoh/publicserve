@@ -80,7 +80,7 @@
     <span class="k">slug</span>: <span class="s">q3-board-pack</span>
     <span class="k">file</span>: <span class="s">report.html</span>
     <span class="k">title</span>: <span class="s">Q3 board pack</span></pre>
-<p>Set <code>promote: false</code> to publish drafts from pull requests. The step outputs <code>version-id</code> and <code>url</code>, turns upload warnings into annotations, and fails the job if publishing fails.</p>
+<p>Set <code>promote: false</code> to publish drafts from pull requests, or <code>notify: true</code> with an optional <code>message</code> to email every reader. The step outputs <code>version-id</code> and <code>url</code>, turns upload warnings into annotations, and fails the job if publishing fails.</p>
 <h3>Anything else</h3>
 <pre>curl -fsS -X POST "$PUBLICSERVE_URL/api/v1/reports/q3-board-pack/versions" \
   -H "Authorization: Bearer $PUBLICSERVE_TOKEN" \
@@ -94,8 +94,14 @@
   <tr><td><code>X-PublicServe-Title</code></td><td>Title, used when the slug is new</td></tr>
   <tr><td><code>X-PublicServe-Promote</code></td><td><code>true</code> makes this version current. A new report's first version is always current</td></tr>
   <tr><td><code>X-PublicServe-Entrypoint</code></td><td>Entry page inside a zip</td></tr>
+  <tr><td><code>X-PublicServe-Notify</code></td><td><code>true</code> emails everyone who can read the report</td></tr>
+  <tr><td><code>X-PublicServe-Message</code></td><td>Message for that email, up to 1,000 characters</td></tr>
 </table>
 <p>A <code>201</code> response returns JSON with <code>version_id</code>, <code>url</code>, <code>entrypoint</code>, <code>file_count</code>, <code>current</code> and <code>warnings</code>. Errors return JSON with an <code>error</code> message. Each token is limited to 60 publishes a minute.</p>
+
+<h2>Telling readers</h2>
+<p>Readers can <strong>Follow</strong> a report or a whole space. They get an email whenever a version becomes current, whether it was just published or promoted later.</p>
+<p>When you publish, tick <strong>Email everyone who can read it</strong> to tell all current readers, with an optional message. That's the replacement for attaching the file to an email. Either way, emails carry a link to the report, never its content, and PublicServe checks access when it sends, so someone who lost access in the meantime gets nothing. Emails go out within a minute.</p>
 
 <h2>Versions</h2>
 <ul>

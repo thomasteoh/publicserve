@@ -29,6 +29,8 @@ pub struct Upload {
     pub filename: Option<String>,
     pub entrypoint: Option<String>,
     pub promote: bool,
+    /// Email everyone who can read the report, with this optional message.
+    pub notify: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -41,6 +43,8 @@ pub struct Published {
     pub current: bool,
     pub report_created: bool,
     pub warnings: Vec<String>,
+    /// Emails queued for followers and, if asked, every reader.
+    pub notified: u64,
 }
 
 pub async fn publish(state: &AppState, actor: &Actor, target: Target<'_>, upload: Upload) -> AppResult<Published> {
@@ -54,7 +58,7 @@ pub async fn publish(state: &AppState, actor: &Actor, target: Target<'_>, upload
     }
 
     let workdir = state.store.temp_path();
-    let Upload { file, kind, filename, entrypoint, promote } = upload;
+    let Upload { file, kind, filename, entrypoint, promote, notify } = upload;
     let prepared = tokio::task::spawn_blocking(move || {
         let r = ingest::prepare(&file.0, kind, filename.as_deref(), entrypoint.as_deref(), workdir);
         (r, file)
@@ -78,7 +82,7 @@ pub async fn publish(state: &AppState, actor: &Actor, target: Target<'_>, upload
         for (n, f) in prepared.files.iter().enumerate() {
             state.store.put_file(&dek, &crate::content::Store::version_key(&version_id, n), &f.src).await?;
         }
-        commit(state, actor, &target, &version_id, &prepared, promote).await
+        commit(state, actor, &target, &version_id, &prepared, promote, notify.as_deref()).await
     }
     .await;
     if result.is_err() {
@@ -94,6 +98,7 @@ async fn commit(
     version_id: &str,
     prepared: &ingest::Prepared,
     promote: bool,
+    notify: Option<&str>,
 ) -> AppResult<Published> {
     let t = now();
     let total_bytes: u64 = prepared.files.iter().map(|f| f.size).sum();
@@ -186,6 +191,17 @@ async fn commit(
         })),
     )
     .await?;
+    let notified = if current {
+        let sender_id = (actor.kind == "user").then_some(actor.id.as_deref()).flatten();
+        let n = crate::web::notify::enqueue(&mut tx, &report_id, version_id, sender_id, actor.label.as_deref(), notify)
+            .await?;
+        if notify.is_some() {
+            crate::web::notify::audit_notified(&mut tx, state, actor, target.org_id, version_id, n).await?;
+        }
+        n
+    } else {
+        0
+    };
     tx.commit().await?;
 
     Ok(Published {
@@ -197,5 +213,6 @@ async fn commit(
         current,
         report_created: created,
         warnings: prepared.warnings.clone(),
+        notified,
     })
 }

@@ -71,6 +71,7 @@ async fn index(
         Vec::new()
     };
     let base = s.base();
+    let following = crate::web::notify::is_subscribed(&state.db.r, &user.id, "space", &s.id).await?;
 
     Ok(ui::page(
         &s.name,
@@ -79,6 +80,7 @@ async fn index(
             div.crumbs { a href={ "/o/" (s.org.slug) } { (s.org.name) } " / " (s.name) }
             h1 { (s.name) }
             p.muted { "Your access: " span.badge { (s.effective_role()) } }
+            (crate::web::notify::button(&user, "space", &s.id, following, &base))
             @if reports.is_empty() {
                 p.muted { "No reports yet." }
             } @else {
@@ -103,6 +105,8 @@ async fn index(
                         label { "Slug" } input type="text" name="slug" required pattern="[a-z0-9][a-z0-9-]{1,39}" placeholder="q3-board-pack";
                         label { "File" } input type="file" name="file" required accept=".html,.htm,.zip";
                         label { "Entry point (only if the zip has several top-level HTML files)" } input type="text" name="entrypoint";
+                        label { input type="checkbox" name="notify" value="1"; " Email everyone who can read it" }
+                        label { "Message for the email (optional)" } input type="text" name="message" maxlength="1000";
                         button type="submit" { "Publish" }
                     }
                 }
@@ -281,15 +285,15 @@ async fn upload_version(
     let form = read_multipart(state, mp).await?;
     user.check_csrf(form.field("_csrf"))?;
     let entry = form.field("entrypoint").trim().to_string();
-    let promote_field = !form.field("promote").is_empty();
+    let promote = !form.field("promote").is_empty();
+    let notify = (!form.field("notify").is_empty()).then(|| form.field("message").to_string());
     let (file, filename) = form.file.ok_or_else(|| bad("Choose a file to upload."))?;
     let kind = detect_kind(&file, filename.as_deref()).await?;
-    let promote = promote_field;
     let p = publish::publish(
         state,
         &user.actor(client),
         Target { org_id: &s.org.id, space_id: &s.id, slug, title: None },
-        Upload { file, kind, filename, entrypoint: (!entry.is_empty()).then_some(entry), promote },
+        Upload { file, kind, filename, entrypoint: (!entry.is_empty()).then_some(entry), promote, notify },
     )
     .await?;
     Ok(published_page(user, s, slug, &p))
@@ -329,13 +333,14 @@ async fn upload_new(
         )));
     }
     let entry = form.field("entrypoint").trim().to_string();
+    let notify = (!form.field("notify").is_empty()).then(|| form.field("message").to_string());
     let (file, filename) = form.file.ok_or_else(|| bad("Choose a file to upload."))?;
     let kind = detect_kind(&file, filename.as_deref()).await?;
     let p = publish::publish(
         state,
         &user.actor(client),
         Target { org_id: &s.org.id, space_id: &s.id, slug: &slug, title: Some(&title) },
-        Upload { file, kind, filename, entrypoint: (!entry.is_empty()).then_some(entry), promote: true },
+        Upload { file, kind, filename, entrypoint: (!entry.is_empty()).then_some(entry), promote: true, notify },
     )
     .await?;
     Ok(published_page(user, s, &slug, &p))
@@ -414,6 +419,9 @@ async fn view(
         Vec::new()
     };
 
+    let following = crate::web::notify::is_subscribed(&state.db.r, &user.id, "report", &report_id).await?;
+    let share_panel =
+        crate::web::share::panel(&state, &user, &s, &report_id, &format!("{}/r/{}", s.base(), report)).await?;
     let shown = match q.v.as_deref() {
         Some(v) => Some(versions.iter().find(|x| x.0 == v && x.7.is_none()).ok_or(AppError::NotFound)?),
         None => current.as_deref().and_then(|c| versions.iter().find(|x| x.0 == c)),
@@ -442,6 +450,7 @@ async fn view(
                     span.muted { (ui::fmt_time(v.1)) " by " (v.6) }
                     @if Some(&v.0) == current.as_ref() { span.badge.ok { "current" } } @else { span.badge.warn { "not current" } }
                 }
+                (crate::web::notify::button(&user, "report", &report_id, following, &base))
                 details {
                     summary { (versions.len()) " versions" @if s.can_publish() { " · publish" } }
                     div.card {
@@ -486,6 +495,8 @@ async fn view(
                                 label { "File" input type="file" name="file" required accept=".html,.htm,.zip"; }
                                 label { "Entry point" input type="text" name="entrypoint" placeholder="optional"; }
                                 label { "Make current" input type="checkbox" name="promote" value="1" checked; }
+                                label { "Email readers" input type="checkbox" name="notify" value="1"; }
+                                label { "Message" input type="text" name="message" maxlength="1000" placeholder="optional"; }
                                 button type="submit" { "Publish" }
                             }
                         }
@@ -511,6 +522,7 @@ async fn view(
                                 button.secondary type="submit" { "Review move" }
                             }
                         }
+                        (share_panel)
                         @if s.can_manage() {
                             form method="post" action={ (base) "/archive" } {
                                 (ui::csrf(&user))
@@ -555,7 +567,7 @@ async fn promote(
     let mut tx = state.db.w.begin().await?;
     let n = sqlx::query(
         "UPDATE reports SET current_version_id = ? WHERE id = ? \
-         AND EXISTS (SELECT 1 FROM versions WHERE id = ? AND report_id = ? AND status = 'committed')",
+         AND EXISTS (SELECT 1 FROM versions WHERE id = ? AND report_id = ? AND status = 'committed' AND withdrawn_at IS NULL)",
     )
     .bind(&version)
     .bind(&report_id)
@@ -574,6 +586,7 @@ async fn promote(
         Event::ok(&s.org.id, "version.promoted").target("version", &version).detail(json!({"report": report_id})),
     )
     .await?;
+    crate::web::notify::enqueue(&mut tx, &report_id, &version, Some(&user.id), Some(&user.email), None).await?;
     tx.commit().await?;
     Ok(Redirect::to(&format!("{}/r/{report}", s.base())).into_response())
 }

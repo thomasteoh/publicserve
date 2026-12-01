@@ -9,6 +9,7 @@ publish = false
 [dependencies]
 aes-gcm = "0.10"
 anyhow = "1"
+argon2 = { version = "0.5", features = ["std"] }
 axum = { version = "0.8", features = ["multipart"] }
 axum-extra = { version = "0.10", features = ["cookie"] }
 base64 = "0.22"

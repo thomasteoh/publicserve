@@ -93,23 +93,74 @@ pub struct ReadableVersion {
     pub report_id: String,
 }
 
+/// The SQL condition for "user `u` can read report `r` right now": org admin, a
+/// member of the report's space, or an unexpired grant on an unarchived report.
+/// Every read path uses this, so enforcement and listings can't disagree. A macro
+/// so queries stay compile-time strings.
+#[macro_export]
+macro_rules! can_read_report {
+    () => {
+        "( EXISTS (SELECT 1 FROM org_members m WHERE m.org_id = r.org_id AND m.user_id = u.id \
+                   AND (m.role = 'admin' OR EXISTS (SELECT 1 FROM space_members sm WHERE sm.space_id = r.space_id AND sm.user_id = u.id))) \
+           OR (r.archived_at IS NULL AND EXISTS (SELECT 1 FROM report_grants g WHERE g.report_id = r.id AND g.user_id = u.id \
+                   AND (g.expires_at IS NULL OR g.expires_at > unixepoch()))) )"
+    };
+}
+
 /// Whether an active user can read a committed version right now.
 pub async fn readable_version(
     pool: &SqlitePool,
     user_id: &str,
     version_id: &str,
 ) -> sqlx::Result<Option<ReadableVersion>> {
-    sqlx::query_as(
+    sqlx::query_as(concat!(
         "SELECT v.org_id, r.space_id, r.id AS report_id FROM versions v \
          JOIN reports r ON r.id = v.report_id \
          JOIN orgs o ON o.id = v.org_id AND o.status = 'active' \
          JOIN users u ON u.id = ? AND u.status = 'active' \
-         JOIN org_members m ON m.org_id = v.org_id AND m.user_id = u.id \
-         WHERE v.id = ? AND v.status = 'committed' AND v.withdrawn_at IS NULL \
-           AND (m.role = 'admin' OR EXISTS (SELECT 1 FROM space_members sm WHERE sm.space_id = r.space_id AND sm.user_id = u.id))",
-    )
+         WHERE v.id = ? AND v.status = 'committed' AND v.withdrawn_at IS NULL AND ",
+        can_read_report!()
+    ))
     .bind(user_id)
     .bind(version_id)
+    .fetch_optional(pool)
+    .await
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct ReadableReport {
+    pub id: String,
+    pub org_id: String,
+    pub org_slug: String,
+    pub org_name: String,
+    pub space_id: String,
+    pub space_slug: String,
+    pub slug: String,
+    pub title: String,
+    pub current_version_id: Option<String>,
+    /// True if the user reads this through space membership or org admin rather than only a grant.
+    pub via_space: bool,
+}
+
+/// A report the user can read by any path, else None.
+pub async fn readable_report(
+    pool: &SqlitePool,
+    user_id: &str,
+    report_id: &str,
+) -> sqlx::Result<Option<ReadableReport>> {
+    sqlx::query_as(concat!(
+        "SELECT r.id, r.org_id, o.slug AS org_slug, o.name AS org_name, r.space_id, s.slug AS space_slug, r.slug, r.title, \
+           r.current_version_id, \
+           EXISTS (SELECT 1 FROM org_members m WHERE m.org_id = r.org_id AND m.user_id = u.id \
+                   AND (m.role = 'admin' OR EXISTS (SELECT 1 FROM space_members sm WHERE sm.space_id = r.space_id AND sm.user_id = u.id))) AS via_space \
+         FROM reports r JOIN spaces s ON s.id = r.space_id \
+         JOIN orgs o ON o.id = r.org_id AND o.status = 'active' \
+         JOIN users u ON u.id = ? AND u.status = 'active' \
+         WHERE r.id = ? AND ",
+        can_read_report!()
+    ))
+    .bind(user_id)
+    .bind(report_id)
     .fetch_optional(pool)
     .await
 }

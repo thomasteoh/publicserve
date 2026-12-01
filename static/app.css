@@ -56,3 +56,5 @@ table.audit td.detail { max-width: 26rem; }
 table.audit td.detail code, table.audit code.id { word-break: break-all; font-size: .8rem; }
 .card > h2:first-child { margin-top: 0; }
 table + .card, .scroll + p, table + div.card { margin-top: 1rem; }
+details .card > form, details .card > table + form { margin-top: .75rem; }
+details .card > h2 { margin-top: 1.5rem; }

@@ -27,6 +27,13 @@ inputs:
   entrypoint:
     description: Entry page inside a zip, if it has several top-level HTML files.
     required: false
+  notify:
+    description: Set to "true" to email everyone who can read the report. Followers are emailed either way when the version becomes current.
+    required: false
+    default: "false"
+  message:
+    description: Message to include in the notification email.
+    required: false
 
 outputs:
   version-id:
@@ -49,6 +56,8 @@ runs:
         PS_TITLE: ${{ inputs.title }}
         PS_PROMOTE: ${{ inputs.promote }}
         PS_ENTRY: ${{ inputs.entrypoint }}
+        PS_NOTIFY: ${{ inputs.notify }}
+        PS_MESSAGE: ${{ inputs.message }}
       run: |
         set -euo pipefail
         echo "::add-mask::$PS_TOKEN"
@@ -64,6 +73,8 @@ runs:
               --data-binary "@$PS_FILE" -o response.json -w '%{http_code}')
         [ -n "$PS_TITLE" ] && args+=(-H "X-PublicServe-Title: $PS_TITLE")
         [ -n "$PS_ENTRY" ] && args+=(-H "X-PublicServe-Entrypoint: $PS_ENTRY")
+        [ "$PS_NOTIFY" = "true" ] && args+=(-H "X-PublicServe-Notify: true")
+        [ -n "$PS_MESSAGE" ] && args+=(-H "X-PublicServe-Message: $PS_MESSAGE")
         status=$(curl "${args[@]}")
         if [ "$status" != "201" ]; then
           echo "::error::PublicServe returned HTTP $status: $(jq -r '.error // .' response.json 2>/dev/null || cat response.json)"

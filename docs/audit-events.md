@@ -38,5 +38,13 @@ Chain `platform` holds sign-in and platform admin events. Each organisation has 
 | `version.withdrawn` | org | version | `report`. Files deleted, row kept |
 | `token.created` | org | token | `name`, `space`, `days`, `prefix` |
 | `token.revoked` | org | token | |
-| `content.view` | org | version | `report`, `path`. HTML documents only |
+| `content.view` | org | version | `report`, `path`. HTML documents only. `actor_type` is `user` or `link` |
+| `share.grant_added` | org | report | `user`, `email`, `expires_at`, `external`, `new_user` |
+| `share.grant_revoked` | org | report | `user` |
+| `share.link_created` | org | share_link | `report`, `label`, `expires_at`, `passcode`, `max_views`, `pinned_version` |
+| `share.link_revoked` | org | share_link | `report` |
+| `share.link_passcode` | org | share_link | Outcome `denied` on a wrong passcode. Actor is the link |
+| `share.all_grants_revoked`, `share.all_links_revoked` | org | | `count` |
+| `version.notified` | org | version | `recipients`. When the publisher asked to email every reader |
+| `user.subscribed`, `user.unsubscribed` | org | report or space | |
 | `audit.read`, `audit.exported` | either | | |
