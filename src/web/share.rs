@@ -367,8 +367,8 @@ pub fn verify_passcode(passcode: &str, phc: &str) -> bool {
     PasswordHash::new(phc).is_ok_and(|h| Argon2::default().verify_password(passcode.as_bytes(), &h).is_ok())
 }
 
-fn link_secret_mac(state: &AppState, secret: &str) -> Vec<u8> {
-    state.keys.token_mac(&format!("link:{secret}"))
+fn link_secret_mac(keys: &crate::crypto::KeyRing, version: i64, secret: &str) -> Option<Vec<u8>> {
+    keys.token_mac_for(version, &format!("link:{secret}"))
 }
 
 async fn create_link(
@@ -417,13 +417,13 @@ async fn create_link(
     let mut tx = state.db.w.begin().await?;
     sqlx::query(
         "INSERT INTO share_links (id, report_id, org_id, prefix, secret_mac, label, version_id, passcode_hash, max_views, \
-         expires_at, created_by, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+         expires_at, created_by, created_at, key_version) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
     )
     .bind(&id)
     .bind(&report_id)
     .bind(&s.org.id)
     .bind(&prefix)
-    .bind(link_secret_mac(&state, &secret))
+    .bind(link_secret_mac(&state.keys, state.keys.version, &secret))
     .bind(label)
     .bind(&pinned)
     .bind(&passcode_hash)
@@ -431,6 +431,7 @@ async fn create_link(
     .bind(expires)
     .bind(&user.id)
     .bind(now())
+    .bind(state.keys.version)
     .execute(&mut *tx)
     .await?;
     audit::append(
@@ -540,12 +541,14 @@ impl LiveLink {
 
 async fn resolve_token(state: &AppState, token: &str) -> AppResult<LiveLink> {
     let (prefix, secret) = token.split_once('_').ok_or(AppError::NotFound)?;
-    let row: Option<(String, Vec<u8>)> = sqlx::query_as("SELECT id, secret_mac FROM share_links WHERE prefix = ?")
-        .bind(prefix)
-        .fetch_optional(&state.db.r)
-        .await?;
-    let (id, mac) = row.ok_or(AppError::NotFound)?;
-    if !ct_eq(&mac, &link_secret_mac(state, secret)) {
+    let row: Option<(String, Vec<u8>, i64)> =
+        sqlx::query_as("SELECT id, secret_mac, key_version FROM share_links WHERE prefix = ?")
+            .bind(prefix)
+            .fetch_optional(&state.db.r)
+            .await?;
+    let (id, mac, version) = row.ok_or(AppError::NotFound)?;
+    let expected = link_secret_mac(&state.keys, version, secret).ok_or(AppError::NotFound)?;
+    if !ct_eq(&mac, &expected) {
         return Err(AppError::NotFound);
     }
     live_link(&state.db.r, &id).await?.ok_or(AppError::NotFound)

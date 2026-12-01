@@ -71,11 +71,7 @@ pub async fn publish(state: &AppState, actor: &Actor, target: Target<'_>, upload
         IngestError::Io(e) => AppError::Internal(e.into()),
     })?;
 
-    let wrapped: Vec<u8> = sqlx::query_scalar("SELECT dek_wrapped FROM orgs WHERE id = ?")
-        .bind(target.org_id)
-        .fetch_one(&state.db.r)
-        .await?;
-    let dek = state.keys.unwrap_dek(target.org_id, &wrapped)?;
+    let dek = state.org_dek(target.org_id).await?;
 
     let version_id = new_id();
     let result = async {

@@ -1,6 +1,6 @@
 # Build plan: phases 3 to 7
 
-Status 2026-12-01. Phases 0 to 3 are released as `v0.1.0`. Phases 4, 5 and 6 are built, ready to tag as `v0.2.0`, `v0.3.0` and `v0.4.0`. This plan covers everything else the PRD and the website promise. `PRD.md` still governs scope; this file says how and in what order.
+Status 2026-12-01. Phases 0 to 3 are released as `v0.1.0`. Phases 4 to 7 are built, ready to tag as `v0.2.0` to `v0.5.0`. That completes this plan; the items under Later remain. This plan covers everything else the PRD and the website promise. `PRD.md` still governs scope; this file says how and in what order.
 
 ## Order, and why it changed
 
@@ -244,7 +244,7 @@ CREATE TABLE sync_runs (
 |---|---|
 | Audit retention | Per-org setting: 90-day floor, default 2 years, or indefinite. The purge job first appends an `audit.checkpoint` event recording the last MAC and count of the range it removes, then deletes whole days through a guard row the triggers check. Verification restarts from the newest checkpoint. Reducing retention is audited at high severity |
 | Daily digest | Emails org admins the day's event count and chain head MAC. Rewriting history then means beating copies in mailboxes the attacker doesn't control. Optional webhook for a SIEM |
-| Key rotation | `publicserve rotate-keys` with old and new master keys set. Rewraps org data keys. Token MACs and audit MACs carry a key version and verify under the matching key, so nothing breaks mid-rotation. `--reencrypt <org>` issues a fresh data key and rewrites that org's content |
+| Key rotation | `publicserve rotate-keys` with old and new master keys set. Rewraps org data keys and keeps every earlier version's audit and token keys in the database, wrapped under the new key. Token, link and audit MACs carry a key version. (Built without `--reencrypt`. Rotation protects data from then on; anyone who already holds the old key and a database copy can read that copy's content either way, so re-encrypting the live files wouldn't change what's exposed.) |
 | Version retention | Per-space "keep last N versions" or "keep for N days". Withdrawal goes through the phase 3 path, so every disposal is audited |
 | Org deletion | Platform admin action with a 14-day grace period that org admins are emailed about and can see. On expiry: delete the wrapped key (content becomes unreadable at once), delete blobs and rows, and keep the platform event. Offer the org's audit export during the grace period |
 | User erasure and export | Self-service export of everything held about you as JSON. Erasure removes the account's email and name and its memberships. Audit events are kept until retention removes them, which the privacy docs explain (see D4) |

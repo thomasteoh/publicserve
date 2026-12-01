@@ -301,11 +301,11 @@ mac = HMAC-SHA256(audit_key, prev_mac || canonical_json(event))
 
 `prev_mac` is the previous event's MAC in the same chain. SQLite serialises writers, so there's no chain-head contention to engineer around.
 
-SQLite triggers abort any `UPDATE` or `DELETE` on the audit table. Retention (phase 7) will drop whole days through a dedicated path that writes a signed checkpoint first, so verification restarts cleanly from it.
+SQLite triggers abort any `UPDATE` or `DELETE` on the audit table. Retention removes old events only through a guarded path that first writes a signed `audit.checkpoint` recording the last removed MAC, so verification restarts cleanly from it. Retention is per org: at least 90 days, two years by default, or forever.
 
 `publicserve audit verify` walks every chain and reports the first break. The org audit page exports JSON Lines with MACs included; `publicserve audit verify --file export.jsonl --key-file ...` checks an export offline.
 
-What it proves: nobody edited or removed events without the audit key. What it doesn't: someone holding both the database and the master key can rewrite history and re-chain it. Phase 7 adds a daily digest emailed to org admins, so a rewrite has to beat a copy the attacker doesn't control.
+What it proves: nobody edited or removed events without the audit key. What it doesn't: someone holding both the database and the master key can rewrite history and re-chain it. A daily digest emails org admins the latest event's fingerprint, so a rewrite has to beat copies the attacker doesn't control.
 
 ### 9.3 Access to the log
 
@@ -330,7 +330,7 @@ Content encryption:
 - Each file is encrypted in 64 KiB chunks with AES-256-GCM. The nonce is a random 7-byte prefix plus a 4-byte chunk counter plus a last-chunk flag. The associated data binds each file to its storage key, so swapping two files on disk fails decryption.
 - Deleting an org deletes its wrapped key. The content becomes unreadable at once, whatever happens to backups.
 
-Rotation: set the new key in `PUBLICSERVE_MASTER_KEY` and the old one in `PUBLICSERVE_MASTER_KEY_PREVIOUS`, then run `publicserve rotate-keys`. It rewraps org data keys and rewrites token MACs. Audit events record the key version they were signed with, so old chains still verify. Phase 7.
+Rotation: set the new key in `PUBLICSERVE_MASTER_KEY` and the old one in `PUBLICSERVE_MASTER_KEY_PREVIOUS`, then run `publicserve rotate-keys`. In one transaction it rewraps every org data key and stores the old version's audit and token keys in the database, wrapped under the new key. Audit events, API tokens and share links record the key version they were made under, so all of them keep verifying through any number of rotations, and the previous key is only needed while the command runs.
 
 ## 11. Privacy
 
@@ -338,8 +338,8 @@ Rotation: set the new key in `PUBLICSERVE_MASTER_KEY` and the old one in `PUBLIC
 - **No third-party calls** except the SMTP server you configure. No telemetry, no update checks, no fonts or scripts from CDNs in the app UI.
 - **Readers aren't exposed to third parties.** The content CSP blocks third-party loads by default (section 8.3).
 - **Separation of duties.** The operator can't read content on disk (encryption), the platform admin can't read it through the app (section 5), and auditors can't read content at all.
-- **Erasure.** Deleting a user removes their email, name and memberships. Audit events stay until retention removes them, because the log can't be edited without breaking its chain; see D4 in `docs/build-plan.md`. Deleting an org crypto-shreds its content. Phase 7.
-- **Data subject export.** A user can download everything held about them as JSON. Phase 7.
+- **Erasure.** Deleting a user removes their email, name and memberships. Audit events stay until retention removes them, because the log can't be edited without breaking its chain; see D4 in `docs/build-plan.md`. Deleting an org, after a 14-day grace period, removes its data key, so its content is unreadable even from backups.
+- **Data subject export.** A user can download everything held about them as JSON from their account page.
 
 ## 12. Operations
 

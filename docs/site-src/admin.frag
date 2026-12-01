@@ -7,6 +7,12 @@
 <p>Give it a name, a URL slug and the email of its first admin. They get an invitation email and become an org admin when they first sign in. An org must always have at least one admin, so you can't remove the last one; invite a replacement first.</p>
 <h3>What you can and can't see</h3>
 <p>You see each organisation's name, status, member count and admins. You can't see its spaces, reports, ordinary members or audit log. If you need to read an org's reports, ask one of its admins to add you as a member. That addition is recorded in the org's own audit log, so the org can see it happened.</p>
+<h3>Delete an organisation</h3>
+<p>Scheduling deletion gives a 14-day grace period. The organisation's admins are emailed and see a warning on its page, so they can export the audit log. You can cancel at any time before then. When the period ends, PublicServe removes the organisation's reports, its encryption key and its audit log, and keeps a record of the deletion in the platform audit log. Because the encryption key goes, backups of its report files can't be read either.</p>
+
+<h3>Erase a person</h3>
+<p>From <strong>Find a user</strong>, <strong>Erase</strong> removes someone's email, name, memberships, shares and sessions. Their past actions stay in organisations' audit logs until retention removes them, because those records exist to show what happened. People can also download their own data and delete their account from their account page.</p>
+
 <h3>Suspend an organisation</h3>
 <p>Suspending blocks its members from it and stops its tokens publishing. Nothing is deleted, and reactivating restores everything.</p>
 <h3>Disable a person</h3>
@@ -69,5 +75,13 @@
 <p>Give the source keys that can only list and read that location. PublicServe tests them before saving, stores them encrypted, and never shows them again. Sources can't use the server's own cloud identity. Unchanged reports are skipped, so a sync that finds nothing new imports nothing. Each run's results, including anything that failed and why, are on the source's page.</p>
 <p>Imported reports are copies. PublicServe serves them itself, with the same access control and audit as any other report, and deleting a source leaves its reports in place.</p>
 
+<h3>Seeing who can read a report</h3>
+<p>Managers and org admins see a <strong>Who can read this right now</strong> table on each report's versions panel: org admins, space members with their role, people it's shared with and when that ends, and any live share links with how many views are left. It comes from the same rules PublicServe enforces, so it can't disagree with what actually happens.</p>
+
+<h3>Keeping and removing old versions</h3>
+<p>Under <strong>Space settings</strong>, an org admin can keep only the newest so many versions of each report, or only versions from the last so many days. A daily job withdraws the rest and records each one. The current version is always kept.</p>
+
 <h3>The audit log</h3>
-<p>Every sign-in to your org, membership change, publish, setting change and report view is recorded, chained to the event before it with an HMAC. Export it as JSON Lines from the audit page. Reading and exporting the log are recorded too. The full list of events is in <a href="https://github.com/thomasteoh/publicserve/blob/main/docs/audit-events.md">audit-events.md</a>.</p>
+<p>Every sign-in to your org, membership change, publish, setting change and report view is recorded, chained to the event before it with an HMAC. Export it as JSON Lines from the audit page. Reading and exporting the log are recorded too.</p>
+<p>Under <strong>Settings → Records</strong> you choose how long to keep it: at least 90 days, two years by default, or forever. Before a daily job removes older events, it adds a signed checkpoint, so the shortened log still verifies end to end. The same page turns the daily digest on or off. The digest is an email to org admins summarising the last day's activity with a fingerprint of the latest audit event. Kept in your mailboxes, those fingerprints make it hard to rewrite the log without anyone noticing.</p>
+<p>The full list of events is in <a href="https://github.com/thomasteoh/publicserve/blob/main/docs/audit-events.md">audit-events.md</a>.</p>

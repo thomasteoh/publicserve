@@ -2,6 +2,24 @@
 
 PublicServe follows semantic versioning. Database migrations run on start-up and only move forward, so upgrading is safe and downgrading isn't: restore a backup instead. Until 1.0, minor versions may change configuration; the notes say when.
 
+## 0.5.0
+
+Records management. No configuration changes; the defaults keep two years of audit history and send a daily digest.
+
+### Audit log
+- Per-organisation retention: at least 90 days, two years by default, or forever. A daily job removes older events after appending a signed `audit.checkpoint`, and verification resumes from it, including for offline exports. Keeping less history is recorded as a high-severity change.
+- A daily email to org admins summarises the last day's activity and carries the latest event's fingerprint. Org admins can turn it off.
+- The audit table can still only be deleted from by the retention job; anything else is refused by the database.
+
+### Keys
+- `publicserve rotate-keys` moves to a new master key in one transaction. Organisation keys are rewrapped; earlier versions' audit and token keys are kept in the database under the new key, so tokens, share links and the whole audit history keep working through any number of rotations.
+
+### Lifecycle
+- Spaces can keep only the newest N versions of each report, or only those from the last N days. A daily job withdraws the rest and records each withdrawal. The current version is always kept.
+- Platform admins can schedule an organisation's deletion with a 14-day grace period. Its admins are emailed and warned; afterwards its reports, encryption key and audit log are removed, and the platform log records it.
+- People can download everything held about them and delete their account. Platform admins can erase an account. Audit events stay until retention removes them.
+- Managers see who can read a report right now, and why.
+
 ## 0.4.0
 
 Sources: pick up reports automatically from S3 or Azure. Nothing changes for existing deployments.

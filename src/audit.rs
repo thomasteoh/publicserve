@@ -7,7 +7,7 @@ use serde::Serialize;
 use serde_json::Value;
 use sqlx::{FromRow, SqliteConnection};
 
-use crate::crypto::{KEY_VERSION, Keys, ct_eq};
+use crate::crypto::{KeyRing, Keys, ct_eq};
 use crate::db::{new_id, now_ms};
 
 pub const PLATFORM: &str = "platform";
@@ -104,7 +104,7 @@ pub async fn append(conn: &mut SqliteConnection, keys: &Keys, actor: &Actor, ev:
         target_type: ev.target_type,
         target_id: ev.target_id,
         detail: &detail,
-        key_version: KEY_VERSION,
+        key_version: keys.version,
     };
     let body = serde_json::to_vec(&canonical).expect("serialisable");
     let mac = keys.audit_mac(prev.as_deref().unwrap_or(&[]), &body);
@@ -126,7 +126,7 @@ pub async fn append(conn: &mut SqliteConnection, keys: &Keys, actor: &Actor, ev:
     .bind(ev.target_type)
     .bind(ev.target_id)
     .bind(&detail)
-    .bind(KEY_VERSION)
+    .bind(keys.version)
     .bind(prev)
     .bind(mac)
     .execute(&mut *conn)
@@ -188,13 +188,28 @@ pub struct ChainReport {
 }
 
 /// Verifies one chain's events, given in sequence order.
-pub fn verify_rows<'a>(keys: &Keys, chain: &str, rows: impl IntoIterator<Item = &'a Row>) -> ChainReport {
+/// Verifies one chain's events, given in sequence order. Each event is checked
+/// with the key version it was signed under. If retention has removed the start
+/// of the chain, the first remaining event must link to the MAC recorded by a
+/// signed `audit.checkpoint` event later in the same chain.
+pub fn verify_rows<'a>(ring: &KeyRing, chain: &str, rows: impl IntoIterator<Item = &'a Row>) -> ChainReport {
+    let rows: Vec<&Row> = rows.into_iter().collect();
+    let checkpoints: Vec<String> = rows
+        .iter()
+        .filter(|r| r.action == "audit.checkpoint")
+        .filter_map(|r| serde_json::from_str::<Value>(&r.detail).ok()?.get("last_mac")?.as_str().map(str::to_string))
+        .collect();
     let mut prev: Vec<u8> = Vec::new();
     let mut events = 0;
-    for row in rows {
+    for (i, row) in rows.iter().enumerate() {
         events += 1;
         let stored_prev = row.prev_mac.clone().unwrap_or_default();
-        let expected = keys.audit_mac(&prev, &row.canonical_bytes());
+        if i == 0 && !stored_prev.is_empty() && checkpoints.contains(&hex::encode(&stored_prev)) {
+            prev = stored_prev.clone();
+        }
+        let Some(expected) = ring.audit_mac_for(row.key_version, &prev, &row.canonical_bytes()) else {
+            return ChainReport { chain: chain.into(), events, broken_at: Some(row.seq) };
+        };
         if !ct_eq(&stored_prev, &prev) || !ct_eq(&expected, &row.mac) || row.chain != chain {
             return ChainReport { chain: chain.into(), events, broken_at: Some(row.seq) };
         }
@@ -203,7 +218,7 @@ pub fn verify_rows<'a>(keys: &Keys, chain: &str, rows: impl IntoIterator<Item = 
     ChainReport { chain: chain.into(), events, broken_at: None }
 }
 
-pub async fn verify_db(pool: &sqlx::SqlitePool, keys: &Keys) -> sqlx::Result<Vec<ChainReport>> {
+pub async fn verify_db(pool: &sqlx::SqlitePool, keys: &KeyRing) -> sqlx::Result<Vec<ChainReport>> {
     let chains: Vec<String> =
         sqlx::query_scalar("SELECT DISTINCT chain FROM audit_events ORDER BY chain").fetch_all(pool).await?;
     let mut out = Vec::new();

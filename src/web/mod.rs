@@ -44,6 +44,8 @@ pub fn router(state: AppState) -> Router {
         .route("/account", get(home::account))
         .route("/account/sessions/{id}/revoke", post(home::revoke_session))
         .route("/account/name", post(home::set_name))
+        .route("/account/export.json", get(home::export))
+        .route("/account/delete", post(home::delete_account))
         .merge(platform::routes())
         .merge(org::routes())
         .merge(space::routes())

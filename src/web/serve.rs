@@ -152,9 +152,7 @@ async fn serve_path(
             .await?
             .ok_or(AppError::NotFound)?;
 
-    let wrapped: Vec<u8> =
-        sqlx::query_scalar("SELECT dek_wrapped FROM orgs WHERE id = ?").bind(&v.org_id).fetch_one(&state.db.r).await?;
-    let dek = state.keys.unwrap_dek(&v.org_id, &wrapped)?;
+    let dek = state.org_dek(&v.org_id).await?;
     let size = size as u64;
     let range = parse_range(headers.get(header::RANGE).and_then(|v| v.to_str().ok()), size);
     if let Some(Err(())) = range {
