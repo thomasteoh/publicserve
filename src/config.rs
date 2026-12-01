@@ -33,6 +33,9 @@ pub struct Config {
     pub content_allowed_hosts: Vec<String>,
     /// Separate origin for report content, on a different site from `base_url`.
     pub content_origin: Option<String>,
+    /// Extra S3 or Azure endpoints sources may use (for MinIO, R2, sovereign
+    /// clouds, emulators). Sources can otherwise only reach AWS and Azure public endpoints.
+    pub source_endpoints: Vec<String>,
     /// Object store URL for report files. `None` means `<data_dir>/content` on local disk.
     pub store_url: Option<String>,
     pub dev: bool,
@@ -156,6 +159,22 @@ impl Config {
         Ok(Config {
             content_origin,
             store_url: var("PUBLICSERVE_STORE")?,
+            source_endpoints: match var("PUBLICSERVE_SOURCE_ENDPOINTS")? {
+                Some(v) => v
+                    .split([',', ' '])
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| {
+                        let u: Url =
+                            s.parse().with_context(|| format!("bad URL in PUBLICSERVE_SOURCE_ENDPOINTS: {s}"))?;
+                        if !matches!(u.scheme(), "https" | "http") {
+                            bail!("PUBLICSERVE_SOURCE_ENDPOINTS entries must be http(s): {s}");
+                        }
+                        Ok(s.trim_end_matches('/').to_string())
+                    })
+                    .collect::<anyhow::Result<_>>()?,
+                None => Vec::new(),
+            },
             base_origin: origin_of(&base_url),
             base_url,
             master_key,

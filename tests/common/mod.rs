@@ -81,6 +81,7 @@ pub fn test_config(dir: &std::path::Path) -> Config {
         content_allowed_hosts: vec![],
         content_origin: None,
         store_url: None,
+        source_endpoints: vec![],
         dev: true,
     }
 }

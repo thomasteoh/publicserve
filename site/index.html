@@ -150,7 +150,7 @@
     <div class="roles">
       <div class="card">
         <h3>Publishers</h3>
-        <p>Upload in the browser, or add one step to the pipeline that already renders the report. Publish a draft, make it current when it's checked, and roll back if something's wrong.</p>
+        <p>Upload in the browser, add one step to the pipeline that renders the report, or let PublicServe pick reports up from the S3 or Azure folder the pipeline already writes to. Publish a draft, make it current when it's checked, and roll back if something's wrong.</p>
       </div>
       <div class="card">
         <h3>Readers</h3>
@@ -231,8 +231,8 @@
       <div class="phase"><span class="tag done">Ready</span><p><strong>Publishing and access.</strong> Organisations, spaces, roles, versions, publishing from a browser or a pipeline, and the access record.</p></div>
       <div class="phase"><span class="tag done">Ready</span><p><strong>Sharing and notifications.</strong> Access for named outside people, expiring links with passcodes and view limits, and emails when a report changes.</p></div>
       <div class="phase"><span class="tag done">Ready</span><p><strong>Storage and isolation.</strong> Report files in Amazon S3 or Azure storage, and an optional separate web address for report content.</p></div>
-      <div class="phase"><span class="tag next">Next</span><p><strong>Pick up reports automatically.</strong> Import reports from an S3 or Azure folder on a schedule, for teams whose pipelines already write there.</p></div>
-      <div class="phase"><span class="tag next">Planned</span><p><strong>Records management.</strong> Retention rules, a daily copy of the access record by email, key rotation, and personal data export and deletion.</p></div>
+      <div class="phase"><span class="tag done">Ready</span><p><strong>Pick up reports automatically.</strong> Import reports from an S3 or Azure folder on a schedule, for teams whose pipelines already write there.</p></div>
+      <div class="phase"><span class="tag next">Next</span><p><strong>Records management.</strong> Retention rules, a daily copy of the access record by email, key rotation, and personal data export and deletion.</p></div>
     </div>
   </div>
 </section>

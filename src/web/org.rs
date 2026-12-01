@@ -61,7 +61,7 @@ async fn index(State(state): State<AppState>, user: CurrentUser, Path(slug): Pat
             h1 { (org.name) }
             p.muted {
                 "Your role: " span.badge { (org.role) }
-                @if org.is_admin() { " · " a href={ "/o/" (org.slug) "/members" } { "Members" } " · " a href={ "/o/" (org.slug) "/tokens" } { "Publish tokens" } " · " a href={ "/o/" (org.slug) "/settings" } { "Settings" } }
+                @if org.is_admin() { " · " a href={ "/o/" (org.slug) "/members" } { "Members" } " · " a href={ "/o/" (org.slug) "/sources" } { "Sources" } " · " a href={ "/o/" (org.slug) "/tokens" } { "API tokens" } " · " a href={ "/o/" (org.slug) "/settings" } { "Settings" } }
                 @if org.can_audit() { " · " a href={ "/o/" (org.slug) "/audit" } { "Audit log" } }
             }
             @if org.role == "auditor" {

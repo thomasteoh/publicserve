@@ -58,6 +58,13 @@
 </table>
 <p>A <code>201</code> response returns JSON with <code>version_id</code>, <code>url</code>, <code>entrypoint</code>, <code>file_count</code>, <code>current</code> and <code>warnings</code>. Errors return JSON with an <code>error</code> message. Each token is limited to 60 publishes a minute.</p>
 
+<h2>Publish from a bucket</h2>
+<p>If your pipeline already writes output to S3 or Azure, an org admin can set up a <a href="admin.html">source</a> to pick reports up from there. Lay the output out as one folder per report, or one HTML file per report. To set a folder's title, address or entry page, add a <code>publicserve.yaml</code> to it:</p>
+<pre><span class="k">title</span>: <span class="s">Ward 7 safety, November</span>
+<span class="k">slug</span>: <span class="s">ward-7-safety</span>
+<span class="k">entrypoint</span>: <span class="s">index.html</span></pre>
+<p>Every line is optional. Without a title, the folder name is used. To sync straight after your pipeline writes, call <code>POST /api/v1/sources/&lt;id&gt;/sync</code> with a <em>sync</em> token. It returns at once and the import runs in the background.</p>
+
 <h2>Telling readers</h2>
 <p>Readers can <strong>Follow</strong> a report or a whole space. They get an email whenever a version becomes current, whether it was just published or promoted later.</p>
 <p>When you publish, tick <strong>Email everyone who can read it</strong> to tell all current readers, with an optional message. That's the replacement for attaching the file to an email. Either way, emails carry a link to the report, never its content, and PublicServe checks access when it sends, so someone who lost access in the meantime gets nothing. Emails go out within a minute.</p>

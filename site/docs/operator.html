@@ -75,6 +75,7 @@
   <tr><td><code>PUBLICSERVE_CONTENT_ALLOWED_HOSTS</code></td><td>no</td><td>https origins every organisation's reports may load from. Org admins can add their own</td></tr>
   <tr><td><code>PUBLICSERVE_CONTENT_URL</code></td><td>no</td><td>A second origin that serves only report content. See below</td></tr>
   <tr><td><code>PUBLICSERVE_STORE</code></td><td>no</td><td>Where report files live: <code>s3://bucket/prefix</code> or <code>az://container/prefix</code>. Default is <code>content/</code> on the data volume</td></tr>
+  <tr><td><code>PUBLICSERVE_SOURCE_ENDPOINTS</code></td><td>no</td><td>Extra S3 or Azure endpoints that sources may connect to, such as a MinIO server or a sovereign cloud. Without it, sources can only reach the public AWS and Azure endpoints</td></tr>
   <tr><td><code>PUBLICSERVE_DEV</code></td><td>no</td><td>Allows <code>http://</code> and writes sign-in links to the log instead of sending them. Never in production</td></tr>
 </table>
 

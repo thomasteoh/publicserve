@@ -50,20 +50,23 @@ jobs:
           fi
 
   stores:
-    # Runs the S3 and Azure store tests against SeaweedFS and Azurite.
+    # Runs the S3 and Azure store and source tests against SeaweedFS and Azurite.
     runs-on: ubuntu-24.04
     env:
       AWS_ENDPOINT: http://127.0.0.1:8333
       AWS_ALLOW_HTTP: "true"
       AWS_REGION: us-east-1
-      AWS_ACCESS_KEY_ID: test
-      AWS_SECRET_ACCESS_KEY: test
+      AWS_ACCESS_KEY_ID: ci-access-key
+      # Distinctive so tests can check it never leaks into pages or the audit log.
+      AWS_SECRET_ACCESS_KEY: ci-secret-7f3a9c
       AZURE_STORAGE_USE_EMULATOR: "true"
       AZURE_STORAGE_ACCOUNT_NAME: devstoreaccount1
       # Azurite's published development key, not a secret.
       AZURE_STORAGE_ACCOUNT_KEY: Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==
       PUBLICSERVE_TEST_S3: s3://publicserve/ci
       PUBLICSERVE_TEST_AZURE: az://publicserve/ci
+      PUBLICSERVE_TEST_S3_ENDPOINT: http://127.0.0.1:8333
+      PUBLICSERVE_TEST_AZURE_ENDPOINT: http://127.0.0.1:10000/devstoreaccount1
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -77,7 +80,7 @@ jobs:
           for i in $(seq 1 30); do curl -fs -o /dev/null http://127.0.0.1:8333/ && break; sleep 2; done
           curl -fsS -X PUT http://127.0.0.1:8333/publicserve
           for i in $(seq 1 30); do python3 e2e/azurite-container.py publicserve | grep -q 201 && break; sleep 2; done
-      - run: cargo test --locked --test stores
+      - run: cargo test --locked --test stores --test sources
 
   docker:
     runs-on: ubuntu-24.04

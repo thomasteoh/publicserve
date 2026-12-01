@@ -2,6 +2,17 @@
 
 PublicServe follows semantic versioning. Database migrations run on start-up and only move forward, so upgrading is safe and downgrading isn't: restore a backup instead. Until 1.0, minor versions may change configuration; the notes say when.
 
+## 0.4.0
+
+Sources: pick up reports automatically from S3 or Azure. Nothing changes for existing deployments.
+
+- Org admins add a source: a bucket or container, an optional folder, the space to import into, and keys that can list and read it. PublicServe tests the connection before saving, seals the keys with the organisation's key, and never shows them again. Sources can't fall back to the server's own cloud identity.
+- Two layouts: one folder per report, or one HTML file per report. A `publicserve.yaml` in a folder can set the title, slug and entry page.
+- Syncs run on request, hourly or daily, or from a pipeline with a new *sync* API token type (`POST /api/v1/sources/<id>/sync`). Unchanged items are skipped by comparing a manifest of sizes and ETags. One sync at a time per organisation; at most 200 items per run.
+- Every item goes through the same validation as an upload, and imported versions are audited with the source as the actor. Updates can become current at once or arrive as drafts.
+- Sources reach only the public AWS and Azure endpoints unless the operator lists others in `PUBLICSERVE_SOURCE_ENDPOINTS`. Bucket, container, account and region names are validated so they can't redirect requests elsewhere.
+- API tokens now have a type: *publish* or *sync*. Existing tokens are publish tokens.
+
 ## 0.3.0
 
 Storage and isolation. Both are optional: an existing deployment keeps working unchanged.

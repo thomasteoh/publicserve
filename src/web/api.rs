@@ -38,6 +38,7 @@ pub fn routes() -> Router<AppState> {
             "/api/v1/reports/{slug}/versions",
             post(api_publish).layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES as usize + 1024 * 1024)),
         )
+        .route("/api/v1/sources/{id}/sync", post(api_sync))
         .route("/o/{org}/tokens", get(tokens_page).post(create_token))
         .route("/o/{org}/tokens/{id}/revoke", post(revoke_token))
 }
@@ -76,6 +77,7 @@ struct TokenCtx {
     name: String,
     org_id: String,
     space_id: String,
+    scope: String,
 }
 
 async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<TokenCtx, ApiError> {
@@ -86,8 +88,8 @@ async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<TokenCtx,
         .ok_or_else(unauthorised)?;
     let rest = raw.strip_prefix("ps_").ok_or_else(unauthorised)?;
     let (prefix, secret) = rest.split_once('_').ok_or_else(unauthorised)?;
-    let row: Option<(String, String, String, String, Vec<u8>)> = sqlx::query_as(
-        "SELECT t.id, t.name, t.org_id, t.space_id, t.secret_mac FROM api_tokens t JOIN orgs o ON o.id = t.org_id \
+    let row: Option<(String, String, String, String, Vec<u8>, String)> = sqlx::query_as(
+        "SELECT t.id, t.name, t.org_id, t.space_id, t.secret_mac, t.scope FROM api_tokens t JOIN orgs o ON o.id = t.org_id \
          WHERE t.prefix = ? AND t.revoked_at IS NULL AND t.expires_at > ? AND o.status = 'active'",
     )
     .bind(prefix)
@@ -95,11 +97,11 @@ async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<TokenCtx,
     .fetch_optional(&state.db.r)
     .await
     .map_err(|e| ApiError::from(AppError::from(e)))?;
-    let (id, name, org_id, space_id, mac) = row.ok_or_else(unauthorised)?;
+    let (id, name, org_id, space_id, mac, scope) = row.ok_or_else(unauthorised)?;
     if !ct_eq(&mac, &state.keys.token_mac(secret)) {
         return Err(unauthorised());
     }
-    Ok(TokenCtx { id, name, org_id, space_id })
+    Ok(TokenCtx { id, name, org_id, space_id, scope })
 }
 
 fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
@@ -114,6 +116,9 @@ async fn api_publish(
     body: Body,
 ) -> Result<Response, ApiError> {
     let token = authenticate(&state, &headers).await?;
+    if token.scope != "publish" {
+        return Err(ApiError(StatusCode::FORBIDDEN, "this token can trigger syncs, not publish".into()));
+    }
     if !state.limiter.allow(&format!("api:{}", token.id), 60, Duration::from_secs(60)) {
         return Err(AppError::TooManyRequests.into());
     }
@@ -188,8 +193,8 @@ async fn render_tokens(
     o: &crate::perm::OrgCtx,
     fresh: Option<(String, String)>,
 ) -> AppResult<Markup> {
-    let tokens: Vec<(String, String, String, String, i64, i64, Option<i64>, Option<i64>)> = sqlx::query_as(
-        "SELECT t.id, t.name, t.prefix, s.name, t.created_at, t.expires_at, t.last_used_at, t.revoked_at \
+    let tokens: Vec<(String, String, String, String, i64, i64, Option<i64>, Option<i64>, String)> = sqlx::query_as(
+        "SELECT t.id, t.name, t.prefix, s.name, t.created_at, t.expires_at, t.last_used_at, t.revoked_at, t.scope \
          FROM api_tokens t JOIN spaces s ON s.id = t.space_id WHERE t.org_id = ? ORDER BY t.created_at DESC",
     )
     .bind(&o.id)
@@ -207,7 +212,7 @@ async fn render_tokens(
         Some(user),
         html! {
             div.crumbs { a href={ "/o/" (o.slug) } { (o.name) } " / tokens" }
-            h1 { "Publish tokens" }
+            h1 { "API tokens" }
             @if let Some((name, raw)) = &fresh {
                 div.notice {
                     p { "Token " strong { (name) } " created. Copy it now; it won't be shown again." }
@@ -220,9 +225,9 @@ async fn render_tokens(
             @if !tokens.is_empty() {
                 table {
                     tr { th { "Name" } th { "Prefix" } th { "Space" } th { "Expires" } th { "Last used" } th { "" } }
-                    @for (id, name, prefix, space, _created, expires, last, revoked) in &tokens {
+                    @for (id, name, prefix, space, _created, expires, last, revoked, scope) in &tokens {
                         tr {
-                            td { (name) }
+                            td { (name) " " span.badge { @if scope == "sync" { "syncs" } @else { "publishes" } } }
                             td { code { "ps_" (prefix) "_…" } }
                             td { (space) }
                             td { (ui::fmt_time(*expires)) }
@@ -251,6 +256,7 @@ async fn render_tokens(
                         label { "Name" input type="text" name="name" required maxlength="80" placeholder="github-actions"; }
                         label { "Space" select name="space_id" { @for (id, name) in &spaces { option value=(id) { (name) } } } }
                         label { "Days valid" input type="number" name="days" value="90" min="1" max=(MAX_TOKEN_DAYS); }
+                    label { "Can" select name="scope" { option value="publish" { "publish reports" } option value="sync" { "trigger source syncs" } } }
                         button type="submit" { "Create" }
                     }
                 }
@@ -266,6 +272,7 @@ struct NewToken {
     name: String,
     space_id: String,
     days: i64,
+    scope: Option<String>,
 }
 
 async fn create_token(
@@ -293,14 +300,18 @@ async fn create_token(
     if !space_ok {
         return Err(AppError::NotFound);
     }
+    let scope = f.scope.as_deref().unwrap_or("publish");
+    if !matches!(scope, "publish" | "sync") {
+        return Err(bad("Unknown token type."));
+    }
     let prefix = random_alnum(8);
     let secret = random_alnum(32);
     let id = new_id();
     let t = now();
     let mut tx = state.db.w.begin().await?;
     sqlx::query(
-        "INSERT INTO api_tokens (id, org_id, space_id, name, prefix, secret_mac, created_by, created_at, expires_at) \
-         VALUES (?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO api_tokens (id, org_id, space_id, name, prefix, secret_mac, created_by, created_at, expires_at, scope) \
+         VALUES (?,?,?,?,?,?,?,?,?,?)",
     )
     .bind(&id)
     .bind(&o.id)
@@ -311,6 +322,7 @@ async fn create_token(
     .bind(&user.id)
     .bind(t)
     .bind(t + f.days * 86400)
+    .bind(scope)
     .execute(&mut *tx)
     .await?;
     audit::append(
@@ -319,7 +331,7 @@ async fn create_token(
         &user.actor(&client),
         Event::ok(&o.id, "token.created")
             .target("token", &id)
-            .detail(json!({"name": name, "space": f.space_id, "days": f.days, "prefix": prefix})),
+            .detail(json!({"name": name, "space": f.space_id, "days": f.days, "prefix": prefix, "scope": scope})),
     )
     .await?;
     tx.commit().await?;
@@ -351,4 +363,40 @@ async fn revoke_token(
         .await?;
     tx.commit().await?;
     Ok(Redirect::to(&format!("/o/{}/tokens", o.slug)).into_response())
+}
+
+/// Triggers a sync of a source in the token's space. Returns at once with the run id.
+async fn api_sync(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let token = authenticate(&state, &headers).await?;
+    if token.scope != "sync" {
+        return Err(ApiError(StatusCode::FORBIDDEN, "this token can publish, not trigger syncs".into()));
+    }
+    if !state.limiter.allow(&format!("api-sync:{}", token.id), 12, Duration::from_secs(3600)) {
+        return Err(AppError::TooManyRequests.into());
+    }
+    let source = crate::sources::load(&state.db.r, &id)
+        .await
+        .map_err(|e| ApiError::from(AppError::from(e)))?
+        .filter(|s| s.space_id == token.space_id && s.org_id == token.org_id && s.disabled_at.is_none())
+        .ok_or_else(|| ApiError::from(AppError::NotFound))?;
+    let run_id = crate::sources::start_run(&state, &source, "api", Some(&token.id)).await.map_err(|e| match e {
+        AppError::BadRequest(m) => ApiError(StatusCode::CONFLICT, m),
+        other => ApiError::from(other),
+    })?;
+    sqlx::query("UPDATE api_tokens SET last_used_at = ? WHERE id = ?")
+        .bind(now())
+        .bind(&token.id)
+        .execute(&state.db.w)
+        .await
+        .map_err(|e| ApiError::from(AppError::from(e)))?;
+    let st = state.clone();
+    let rid = run_id.clone();
+    tokio::spawn(async move {
+        crate::sources::execute_run(&st, &source, &rid).await;
+    });
+    Ok((StatusCode::ACCEPTED, Json(json!({"run_id": run_id}))).into_response())
 }

@@ -75,8 +75,8 @@
 </table>
 <p>Org admins can also rename a space, delete one once it's empty, and move a report to another space. Before a move, PublicServe lists who will gain and lose access.</p>
 
-<h3>Publish tokens</h3>
-<p>Tokens let CI publish without a person signing in. Each one belongs to one space, expires within a year, and can only publish: a stolen token can't read anything. The token is shown once, on the page where you create it. Revoke it from the same page; that takes effect on the next request.</p>
+<h3>API tokens</h3>
+<p>Tokens let CI publish, or trigger a source sync, without a person signing in. Each one belongs to one space, expires within a year, and does only the one job it was made for. A stolen token can't read anything. The token is shown once, on the page where you create it. Revoke it from the same page; that takes effect on the next request.</p>
 
 <h3>Settings: hosts report content may load from</h3>
 <p>By default, reports can't load anything from other websites. That stops a report sending what it can see somewhere else, and stops a CDN learning who reads which report. If your reports load libraries from a CDN, list its origin here, one per line, such as <code>https://cdn.plot.ly</code>. Reports can also send requests to listed hosts, so keep the list short. Self-contained reports need nothing.</p>
@@ -98,6 +98,17 @@
   <tr><td>Require a passcode on every link</td><td>off</td></tr>
 </table>
 <p>Turning a setting off stops new shares but leaves existing ones working, so it doesn't break a review in progress. The settings page shows how many shares are live, with buttons to revoke every grant or every link at once.</p>
+
+<h3>Sources: picking up reports automatically</h3>
+<p>If a team's pipeline already writes rendered reports to an S3 bucket or Azure container, a source imports them without changing the pipeline. Find it under <strong>Sources</strong> on the organisation page.</p>
+<ul>
+  <li>Name the bucket or container, an optional folder inside it, and the space to import into.</li>
+  <li>Choose a layout. Either each report has its own folder (a rendered site, or a single HTML file), or every report is an HTML file in one folder. The folder or file name becomes the report's address.</li>
+  <li>Choose how often to check: only when asked, every hour, or every day. A pipeline can also trigger a sync with an API token of the <em>sync</em> type.</li>
+  <li>Decide whether updates become current straight away, or arrive as drafts for someone to check and promote.</li>
+</ul>
+<p>Give the source keys that can only list and read that location. PublicServe tests them before saving, stores them encrypted, and never shows them again. Sources can't use the server's own cloud identity. Unchanged reports are skipped, so a sync that finds nothing new imports nothing. Each run's results, including anything that failed and why, are on the source's page.</p>
+<p>Imported reports are copies. PublicServe serves them itself, with the same access control and audit as any other report, and deleting a source leaves its reports in place.</p>
 
 <h3>The audit log</h3>
 <p>Every sign-in to your org, membership change, publish, setting change and report view is recorded, chained to the event before it with an HMAC. Export it as JSON Lines from the audit page. Reading and exporting the log are recorded too. The full list of events is in <a href="https://github.com/thomasteoh/publicserve/blob/main/docs/audit-events.md">audit-events.md</a>.</p>

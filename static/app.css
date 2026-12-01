@@ -59,3 +59,6 @@ table.audit td.detail code, table.audit code.id { word-break: break-all; font-si
 table + .card, .scroll + p, table + div.card { margin-top: 1rem; }
 details .card > form, details .card > table + form { margin-top: .75rem; }
 details .card > h2 { margin-top: 1.5rem; }
+.inline-forms { display: flex; gap: .6rem; flex-wrap: wrap; }
+.inline-forms form { margin: 0; }
+.card > form + form { margin-top: 1.25rem; }
