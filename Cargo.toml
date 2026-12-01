@@ -9,6 +9,7 @@ publish = false
 [dependencies]
 aes-gcm = "0.10"
 anyhow = "1"
+bytes = "1"
 argon2 = { version = "0.5", features = ["std"] }
 axum = { version = "0.8", features = ["multipart"] }
 axum-extra = { version = "0.10", features = ["cookie"] }
@@ -20,6 +21,8 @@ hkdf = "0.12"
 hmac = "0.12"
 ipnet = "2"
 lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1", "tokio1-rustls-tls", "hostname"] }
+object_store = { version = "0.14", default-features = false, features = ["aws", "azure", "fs"] }
+psl = "2"
 maud = { version = "0.27", features = ["axum"] }
 rand = "0.8"
 serde = { version = "1", features = ["derive"] }

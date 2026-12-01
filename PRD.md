@@ -95,6 +95,8 @@ Every secret can come from `NAME` or from a file at `NAME_FILE`, for Docker and 
 | `PUBLICSERVE_AUDIT_IP` | no | `full` (default), `truncated` (/24 and /48) or `none` |
 | `PUBLICSERVE_CONTENT_ALLOWED_HOSTS` | no | Extra origins report content may load from, such as `https://cdn.plot.ly`. Default none |
 | `PUBLICSERVE_MASTER_KEY_PREVIOUS` | no | Old master key during rotation |
+| `PUBLICSERVE_CONTENT_URL` | no | Separate origin for report content, on a different site from the base URL |
+| `PUBLICSERVE_STORE` | no | `s3://bucket/prefix` or `az://container/prefix` for report files. Default is local disk under the data directory |
 | `PUBLICSERVE_DEV` | no | Allows `http://`, prints magic links to the log instead of mailing them |
 
 ## 5. Tenancy and roles

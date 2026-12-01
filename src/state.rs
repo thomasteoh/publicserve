@@ -18,9 +18,13 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(cfg: Config, db: Db, mailer: Mailer) -> Self {
+    pub fn new(cfg: Config, db: Db, mailer: Mailer) -> anyhow::Result<Self> {
         let keys = Keys::new(&cfg.master_key);
-        let store = Store::new(cfg.data_dir.join("content"), cfg.data_dir.join("tmp"));
-        AppState { keys: Arc::new(keys), cfg: Arc::new(cfg), db, mailer, limiter: Arc::default(), store }
+        let tmp = cfg.data_dir.join("tmp");
+        let store = match &cfg.store_url {
+            Some(url) => Store::from_url(url, tmp)?,
+            None => Store::local(cfg.data_dir.join("content"), tmp)?,
+        };
+        Ok(AppState { keys: Arc::new(keys), cfg: Arc::new(cfg), db, mailer, limiter: Arc::default(), store })
     }
 }
