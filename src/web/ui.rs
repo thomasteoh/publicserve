@@ -25,6 +25,7 @@ pub fn shell(title: &str, user: Option<&CurrentUser>, main_class: &str, body: Ma
                     a.brand href="/" { "PublicServe" }
                     @if let Some(u) = user {
                         nav {
+                            a href="/search" { "Search" }
                             @if u.is_platform_admin { a href="/admin" { "Platform admin" } }
                             a href="/account" { (u.email) }
                             form method="post" action="/logout" {

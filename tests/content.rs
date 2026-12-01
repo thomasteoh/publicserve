@@ -874,3 +874,35 @@ async fn withdrawn_versions_cannot_be_promoted() {
     let r = t.post(&mut w.ada, &format!("/o/acme/s/finance/r/q3/versions/{v1}/promote"), &[("_csrf", &csrf)]).await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
 }
+
+// --- Search -------------------------------------------------------------------
+
+#[tokio::test]
+async fn search_finds_only_what_you_can_read() {
+    let t = TestApp::new().await;
+    let mut w = world(&t).await;
+    publish_html(&t, &mut w.carol).await;
+    // A second space bob isn't in.
+    let csrf = t.csrf(&mut w.ada).await;
+    t.post(&mut w.ada, "/o/acme/spaces", &[("_csrf", &csrf), ("name", "Board"), ("slug", "board")]).await;
+    upload(
+        &t,
+        &mut w.ada,
+        "/o/acme/s/board/reports",
+        &[("_csrf", &csrf), ("title", "Q3 secret board minutes"), ("slug", "q3-minutes")],
+        ("m.html", b"<p>m"),
+    )
+    .await;
+
+    let bob = t.get(&mut w.bob, "/search?q=q3").await.text();
+    assert!(bob.contains("Q3 board pack"));
+    assert!(!bob.contains("secret board minutes"), "bob can't read the board space");
+    let ada = t.get(&mut w.ada, "/search?q=q3").await.text();
+    assert!(ada.contains("Q3 board pack") && ada.contains("secret board minutes"));
+    assert!(
+        !t.get(&mut w.ada, "/search?q=%25").await.text().contains("<table"),
+        "a bare wildcard is too short and literal"
+    );
+    // Auditors read no content, so they find nothing.
+    assert!(!t.get(&mut w.audrey, "/search?q=q3").await.text().contains("Q3 board pack"));
+}

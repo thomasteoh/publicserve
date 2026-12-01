@@ -6,6 +6,7 @@ pub mod login;
 pub mod notify;
 pub mod org;
 pub mod platform;
+pub mod search;
 pub mod serve;
 pub mod share;
 pub mod sources;
@@ -54,6 +55,7 @@ pub fn router(state: AppState) -> Router {
         .merge(share::routes())
         .merge(notify::routes())
         .merge(sources::routes())
+        .merge(search::routes())
         .layer(DefaultBodyLimit::max(64 * 1024))
         .layer(middleware::from_fn_with_state(state.clone(), origin_check))
         .layer(middleware::from_fn_with_state(state.clone(), security_headers))

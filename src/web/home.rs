@@ -40,6 +40,7 @@ pub async fn index(State(state): State<AppState>, user: CurrentUser) -> AppResul
         "Home",
         Some(&user),
         html! {
+            @if !orgs.is_empty() || !shared.is_empty() { (crate::web::search::search_box("")) }
             @if !shared.is_empty() {
                 h1 { "Shared with you" }
                 table {

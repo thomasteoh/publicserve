@@ -29,7 +29,7 @@ td.actions form { display: inline; }
 form.stack label { display: block; margin: .6rem 0 .2rem; font-weight: 600; font-size: .9rem; }
 form.inline { display: flex; gap: .5rem; flex-wrap: wrap; align-items: end; }
 form.inline label { display: flex; flex-direction: column; font-size: .85rem; font-weight: 600; gap: .2rem; }
-input[type=text], input[type=email], input[type=number], select, input[type=file], textarea {
+input[type=text], input[type=email], input[type=number], input[type=search], input[type=password], select, input[type=file], textarea {
   font: inherit; padding: .45rem .6rem; border: 1px solid var(--line); border-radius: 6px; background: #fff; min-width: 12rem;
 }
 form.stack input, form.stack select, form.stack textarea { width: 100%; }
@@ -62,3 +62,5 @@ details .card > h2 { margin-top: 1.5rem; }
 .inline-forms { display: flex; gap: .6rem; flex-wrap: wrap; }
 .inline-forms form { margin: 0; }
 .card > form + form { margin-top: 1.25rem; }
+form.search { margin-bottom: 1.5rem; }
+form.search input[type=search] { min-width: 22rem; }
