@@ -35,6 +35,7 @@ pub fn router(state: AppState) -> Router {
         .route("/", get(home::index))
         .route("/account", get(home::account))
         .route("/account/sessions/{id}/revoke", post(home::revoke_session))
+        .route("/account/name", post(home::set_name))
         .merge(platform::routes())
         .merge(org::routes())
         .merge(space::routes())
@@ -43,8 +44,29 @@ pub fn router(state: AppState) -> Router {
         .layer(DefaultBodyLimit::max(64 * 1024))
         .layer(middleware::from_fn_with_state(state.clone(), origin_check))
         .layer(middleware::from_fn_with_state(state.clone(), security_headers))
+        .layer(middleware::from_fn(request_id))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
+}
+
+tokio::task_local! {
+    /// The current request's id, shown on error pages and attached to every log line.
+    pub static REQUEST_ID: String;
+}
+
+pub fn current_request_id() -> String {
+    REQUEST_ID.try_with(|id| id.clone()).unwrap_or_else(|_| crate::db::new_id())
+}
+
+async fn request_id(req: Request, next: Next) -> Response {
+    use tracing::Instrument;
+    let id = crate::db::new_id();
+    let span = tracing::info_span!("request", id = %id, method = %req.method(), path = %req.uri().path());
+    let mut res = REQUEST_ID.scope(id.clone(), next.run(req).instrument(span)).await;
+    if let Ok(v) = HeaderValue::from_str(&id) {
+        res.headers_mut().insert("x-request-id", v);
+    }
+    res
 }
 
 async fn healthz(State(state): State<AppState>) -> Response {

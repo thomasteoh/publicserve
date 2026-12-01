@@ -28,6 +28,7 @@ pub fn routes() -> Router<AppState> {
         .route("/o/{org}/members", get(members).post(add_member))
         .route("/o/{org}/members/{user_id}/role", post(set_role))
         .route("/o/{org}/members/{user_id}/remove", post(remove_member))
+        .route("/o/{org}/settings", get(settings_page).post(save_settings))
         .route("/o/{org}/audit", get(audit_page))
         .route("/o/{org}/audit.jsonl", get(audit_export))
 }
@@ -57,7 +58,7 @@ async fn index(State(state): State<AppState>, user: CurrentUser, Path(slug): Pat
             h1 { (org.name) }
             p.muted {
                 "Your role: " span.badge { (org.role) }
-                @if org.is_admin() { " · " a href={ "/o/" (org.slug) "/members" } { "Members" } " · " a href={ "/o/" (org.slug) "/tokens" } { "Publish tokens" } }
+                @if org.is_admin() { " · " a href={ "/o/" (org.slug) "/members" } { "Members" } " · " a href={ "/o/" (org.slug) "/tokens" } { "Publish tokens" } " · " a href={ "/o/" (org.slug) "/settings" } { "Settings" } }
                 @if org.can_audit() { " · " a href={ "/o/" (org.slug) "/audit" } { "Audit log" } }
             }
             @if org.role == "auditor" {
@@ -416,4 +417,114 @@ async fn audit_export(
     let filename = format!("attachment; filename=\"publicserve-audit-{}.jsonl\"", org.slug);
     Ok(([(header::CONTENT_TYPE, "application/x-ndjson".to_string()), (header::CONTENT_DISPOSITION, filename)], body)
         .into_response())
+}
+
+/// Origins this org's report content may load from, on top of the global list.
+pub async fn content_hosts(pool: &sqlx::SqlitePool, org_id: &str) -> sqlx::Result<Vec<String>> {
+    let raw: Option<String> = sqlx::query_scalar("SELECT content_hosts FROM org_settings WHERE org_id = ?")
+        .bind(org_id)
+        .fetch_optional(pool)
+        .await?;
+    Ok(raw.unwrap_or_default().split_whitespace().map(str::to_string).collect())
+}
+
+/// Parses one https origin per line. Rejects anything that isn't a bare origin.
+pub fn parse_hosts(raw: &str) -> AppResult<Vec<String>> {
+    let mut out = Vec::new();
+    for line in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let u: url::Url = line.parse().map_err(|_| bad(format!("{line} isn't a URL.")))?;
+        if u.scheme() != "https"
+            || u.host_str().is_none()
+            || u.path() != "/"
+            || u.query().is_some()
+            || !u.username().is_empty()
+        {
+            return Err(bad(format!("{line} must be a bare https origin, like https://cdn.plot.ly")));
+        }
+        let origin = crate::config::origin_of(&u);
+        if !out.contains(&origin) {
+            out.push(origin);
+        }
+    }
+    if out.len() > 20 {
+        return Err(bad("Up to 20 hosts."));
+    }
+    Ok(out)
+}
+
+async fn settings_page(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(slug): Path<String>,
+) -> AppResult<Markup> {
+    let org = org_ctx(&state.db.r, &user.id, &slug).await?;
+    org.require_admin()?;
+    let hosts = content_hosts(&state.db.r, &org.id).await?;
+    let global = &state.cfg.content_allowed_hosts;
+    Ok(ui::page(
+        "Settings",
+        Some(&user),
+        html! {
+            div.crumbs { a href={ "/o/" (org.slug) } { (org.name) } " / settings" }
+            h1 { "Organisation settings" }
+            div.card {
+                h2 { "Hosts report content may load from" }
+                p.muted {
+                    "Reports run sandboxed and can't contact other sites unless they're listed here. "
+                    "List a host only if your reports load scripts, styles or fonts from it. Self-contained reports need nothing. "
+                    "Reports can send requests to listed hosts too, so keep the list short."
+                }
+                @if !global.is_empty() {
+                    p.muted { "Allowed for every organisation by the operator: " @for h in global { code { (h) } " " } }
+                }
+                form.stack method="post" action={ "/o/" (org.slug) "/settings" } {
+                    (ui::csrf(&user))
+                    label for="hosts" { "One https origin per line" }
+                    textarea #hosts name="content_hosts" rows="5" placeholder="https://cdn.plot.ly" { (hosts.join("\n")) }
+                    button type="submit" { "Save" }
+                }
+            }
+        },
+    ))
+}
+
+#[derive(Deserialize)]
+struct SettingsForm {
+    #[serde(rename = "_csrf")]
+    csrf: String,
+    content_hosts: String,
+}
+
+async fn save_settings(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    client: Client,
+    Path(slug): Path<String>,
+    Form(f): Form<SettingsForm>,
+) -> AppResult<Response> {
+    let org = org_ctx(&state.db.r, &user.id, &slug).await?;
+    org.require_admin()?;
+    user.check_csrf(&f.csrf)?;
+    let new = parse_hosts(&f.content_hosts)?;
+    let old = content_hosts(&state.db.r, &org.id).await?;
+    let mut tx = state.db.w.begin().await?;
+    sqlx::query(
+        "INSERT INTO org_settings (org_id, content_hosts) VALUES (?, ?) \
+         ON CONFLICT (org_id) DO UPDATE SET content_hosts = excluded.content_hosts",
+    )
+    .bind(&org.id)
+    .bind(new.join(" "))
+    .execute(&mut *tx)
+    .await?;
+    audit::append(
+        &mut tx,
+        &state.keys,
+        &user.actor(&client),
+        Event::ok(&org.id, "org.settings_changed").target("org", &org.id).detail(json!({
+            "setting": "content_hosts", "from": old, "to": new,
+        })),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Redirect::to(&format!("/o/{}/settings", org.slug)).into_response())
 }

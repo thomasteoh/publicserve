@@ -78,6 +78,7 @@ async fn serve() -> anyhow::Result<()> {
     let state = AppState::new(cfg, db, mailer);
     content::startup(&state).await.context("preparing content store")?;
 
+    tokio::spawn(publicserve::jobs::run_scheduler(state.clone()));
     let app = web::router(state);
     let listener = tokio::net::TcpListener::bind(listen).await.with_context(|| format!("binding {listen}"))?;
     tracing::info!(%listen, version = env!("CARGO_PKG_VERSION"), "publicserve listening");

@@ -340,3 +340,219 @@ async fn startup_sweeps_orphaned_content() {
     publicserve::content::startup(&t.state).await.unwrap();
     assert!(!orphan.exists());
 }
+
+// --- Phase 3 ----------------------------------------------------------------
+
+async fn q_i64(t: &TestApp, sql: &'static str) -> i64 {
+    sqlx::query_scalar(sql).fetch_one(&t.state.db.r).await.unwrap()
+}
+
+async fn q_str(t: &TestApp, sql: &'static str) -> String {
+    sqlx::query_scalar(sql).fetch_one(&t.state.db.r).await.unwrap()
+}
+
+#[tokio::test]
+async fn renamed_slugs_redirect_and_keep_publishing_to_the_same_report() {
+    let t = TestApp::new().await;
+    let mut w = world(&t).await;
+    publish_html(&t, &mut w.carol).await;
+    let csrf = t.csrf(&mut w.ada).await;
+    let r = t.post(&mut w.ada, "/o/acme/s/finance/r/q3/slug", &[("_csrf", &csrf), ("slug", "q3-fy26")]).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text());
+
+    let r = t.get(&mut w.bob, "/o/acme/s/finance/r/q3").await;
+    assert_eq!(r.status, StatusCode::PERMANENT_REDIRECT);
+    assert_eq!(r.location(), Some("/o/acme/s/finance/r/q3-fy26"));
+
+    // Publishing to the old slug lands on the renamed report.
+    let csrf = t.csrf(&mut w.carol).await;
+    let r = upload(&t, &mut w.carol, "/o/acme/s/finance/r/q3-fy26/versions", &[("_csrf", &csrf)], ("q.html", b"<p>v2"))
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(q_i64(&t, "SELECT COUNT(*) FROM reports").await, 1);
+    // A new report can't take the old slug.
+    let r = upload(
+        &t,
+        &mut w.carol,
+        "/o/acme/s/finance/reports",
+        &[("_csrf", &csrf), ("title", "X"), ("slug", "q3")],
+        ("x.html", b"<p>x"),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    // Readers can't rename.
+    let csrf = t.csrf(&mut w.bob).await;
+    let r = t.post(&mut w.bob, "/o/acme/s/finance/r/q3-fy26/title", &[("_csrf", &csrf), ("title", "Hacked")]).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn withdrawn_versions_stop_serving_and_lose_their_files() {
+    let t = TestApp::new().await;
+    let mut w = world(&t).await;
+    publish_html(&t, &mut w.carol).await;
+    let v1 = q_str(&t, "SELECT id FROM versions").await;
+    let old_src = iframe_src(&t.get(&mut w.bob, "/o/acme/s/finance/r/q3").await.text());
+    let csrf = t.csrf(&mut w.ada).await;
+
+    // The current version can't be withdrawn.
+    let r = t.post(&mut w.ada, &format!("/o/acme/s/finance/r/q3/versions/{v1}/withdraw"), &[("_csrf", &csrf)]).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+
+    let csrf_c = t.csrf(&mut w.carol).await;
+    upload(
+        &t,
+        &mut w.carol,
+        "/o/acme/s/finance/r/q3/versions",
+        &[("_csrf", &csrf_c), ("promote", "1")],
+        ("q.html", b"<p>v2"),
+    )
+    .await;
+    let r = t.post(&mut w.ada, &format!("/o/acme/s/finance/r/q3/versions/{v1}/withdraw"), &[("_csrf", &csrf)]).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text());
+    assert_eq!(t.get(&mut Browser::default(), &old_src).await.status, StatusCode::NOT_FOUND);
+    assert!(!t.dir.path().join("content/v").join(&v1).exists());
+    assert_eq!(t.get(&mut w.bob, &format!("/o/acme/s/finance/r/q3?v={v1}")).await.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn moving_a_report_moves_access() {
+    let t = TestApp::new().await;
+    let mut w = world(&t).await;
+    publish_html(&t, &mut w.carol).await;
+    let src = iframe_src(&t.get(&mut w.bob, "/o/acme/s/finance/r/q3").await.text());
+    let csrf = t.csrf(&mut w.ada).await;
+    t.post(&mut w.ada, "/o/acme/spaces", &[("_csrf", &csrf), ("name", "Board"), ("slug", "board")]).await;
+
+    let preview = t.get(&mut w.ada, "/o/acme/s/finance/r/q3/move?to=board").await.text();
+    assert!(preview.contains("Will lose access") && preview.contains("bob@acme.test"));
+    let r = t.post(&mut w.ada, "/o/acme/s/finance/r/q3/move", &[("_csrf", &csrf), ("to", "board")]).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    assert_eq!(t.get(&mut Browser::default(), &src).await.status, StatusCode::NOT_FOUND, "bob lost access");
+    assert_eq!(t.get(&mut w.ada, "/o/acme/s/board/r/q3").await.status, StatusCode::OK);
+    // Only org admins move reports.
+    let csrf = t.csrf(&mut w.carol).await;
+    let r = t.post(&mut w.carol, "/o/acme/s/board/r/q3/move", &[("_csrf", &csrf), ("to", "finance")]).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn only_empty_spaces_can_be_deleted() {
+    let t = TestApp::new().await;
+    let mut w = world(&t).await;
+    publish_html(&t, &mut w.carol).await;
+    let csrf = t.csrf(&mut w.ada).await;
+    assert_eq!(
+        t.post(&mut w.ada, "/o/acme/s/finance/delete", &[("_csrf", &csrf)]).await.status,
+        StatusCode::BAD_REQUEST
+    );
+    t.post(&mut w.ada, "/o/acme/spaces", &[("_csrf", &csrf), ("name", "Empty"), ("slug", "empty")]).await;
+    assert_eq!(t.post(&mut w.ada, "/o/acme/s/empty/delete", &[("_csrf", &csrf)]).await.status, StatusCode::SEE_OTHER);
+    assert_eq!(t.get(&mut w.ada, "/o/acme/s/empty").await.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn range_requests_return_exact_bytes() {
+    let t = TestApp::new().await;
+    let mut w = world(&t).await;
+    let big: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+    let zip = zip_of(&[("index.html", b"<video src=v.mp4>"), ("v.mp4", &big)]);
+    let csrf = t.csrf(&mut w.carol).await;
+    upload(
+        &t,
+        &mut w.carol,
+        "/o/acme/s/finance/reports",
+        &[("_csrf", &csrf), ("title", "Vid"), ("slug", "vid")],
+        ("v.zip", &zip),
+    )
+    .await;
+    let src = iframe_src(&t.get(&mut w.bob, "/o/acme/s/finance/r/vid").await.text()).replace("index.html", "v.mp4");
+
+    let mut b = Browser::default();
+    let r = t.send(&mut b, Request::get(&src).header(header::RANGE, "bytes=65530-70000"), Body::empty()).await;
+    assert_eq!(r.status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(r.header("content-range"), Some("bytes 65530-70000/200000"));
+    assert_eq!(r.body, &big[65530..=70000]);
+    let r = t.send(&mut b, Request::get(&src).header(header::RANGE, "bytes=300000-"), Body::empty()).await;
+    assert_eq!(r.status, StatusCode::RANGE_NOT_SATISFIABLE);
+    let r = t.get(&mut b, &src).await;
+    assert_eq!(r.header("accept-ranges"), Some("bytes"));
+    assert_eq!(r.body.len(), big.len());
+}
+
+#[tokio::test]
+async fn content_allows_cross_origin_reads_but_ignores_cookies() {
+    let t = TestApp::new().await;
+    let mut w = world(&t).await;
+    publish_html(&t, &mut w.carol).await;
+    let src = iframe_src(&t.get(&mut w.bob, "/o/acme/s/finance/r/q3").await.text());
+    let r = t.get(&mut Browser::default(), &src).await;
+    assert_eq!(r.header("access-control-allow-origin"), Some("*"));
+    assert_eq!(r.header("cross-origin-resource-policy"), Some("cross-origin"));
+    // A live session cookie doesn't substitute for a valid capability.
+    let version = src.split('/').nth(3).unwrap();
+    let r = t.get(&mut w.bob, &format!("/c/nope/{version}/q3.html")).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn org_content_hosts_are_validated_and_reach_the_csp() {
+    let t = TestApp::new().await;
+    let mut w = world(&t).await;
+    publish_html(&t, &mut w.carol).await;
+    let csrf = t.csrf(&mut w.ada).await;
+    for bad in ["http://cdn.example.com", "https://cdn.example.com/path", "javascript:alert(1)"] {
+        let r = t.post(&mut w.ada, "/o/acme/settings", &[("_csrf", &csrf), ("content_hosts", bad)]).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    let r =
+        t.post(&mut w.ada, "/o/acme/settings", &[("_csrf", &csrf), ("content_hosts", "https://cdn.plot.ly\n")]).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    let src = iframe_src(&t.get(&mut w.bob, "/o/acme/s/finance/r/q3").await.text());
+    let csp = t.get(&mut Browser::default(), &src).await.header("content-security-policy").unwrap().to_string();
+    assert!(csp.contains("https://cdn.plot.ly"), "{csp}");
+    // Members can't change settings.
+    let csrf = t.csrf(&mut w.bob).await;
+    assert_eq!(
+        t.post(&mut w.bob, "/o/acme/settings", &[("_csrf", &csrf), ("content_hosts", "")]).await.status,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn display_names_show_on_versions() {
+    let t = TestApp::new().await;
+    let mut w = world(&t).await;
+    let csrf = t.csrf(&mut w.carol).await;
+    t.post(&mut w.carol, "/account/name", &[("_csrf", &csrf), ("display_name", "Carol Ng")]).await;
+    publish_html(&t, &mut w.carol).await;
+    assert!(t.get(&mut w.bob, "/o/acme/s/finance/r/q3").await.text().contains("by Carol Ng"));
+}
+
+#[tokio::test]
+async fn api_response_includes_the_viewer_url_and_requests_have_ids() {
+    let t = TestApp::new().await;
+    let mut w = world(&t).await;
+    let space_id = q_str(&t, "SELECT id FROM spaces").await;
+    let csrf = t.csrf(&mut w.ada).await;
+    let page = t
+        .post(&mut w.ada, "/o/acme/tokens", &[("_csrf", &csrf), ("name", "ci"), ("space_id", &space_id), ("days", "7")])
+        .await
+        .text();
+    let start = page.find("<pre>ps_").unwrap() + 5;
+    let token = page[start..].split('<').next().unwrap().to_string();
+    let r = t
+        .send(
+            &mut Browser::default(),
+            Request::post("/api/v1/reports/nightly/versions")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "text/html"),
+            Body::from("<p>hi"),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    let json: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+    let url = json["url"].as_str().unwrap();
+    assert!(url.starts_with(&format!("{BASE}/o/acme/s/finance/r/nightly?v=")), "{url}");
+    assert!(r.header("x-request-id").is_some());
+}

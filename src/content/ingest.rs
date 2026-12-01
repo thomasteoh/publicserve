@@ -248,7 +248,7 @@ fn scan_warnings(files: &[PreparedFile]) -> Vec<String> {
     }
     if !external.is_empty() {
         w.push(format!(
-            "{} loads scripts or styles from another site. Those are blocked unless the host is in PUBLICSERVE_CONTENT_ALLOWED_HOSTS. Render with embed-resources to avoid this.",
+            "{} loads scripts or styles from another site. Those are blocked unless an org admin allows the host in the organisation settings. Render with embed-resources to avoid this.",
             external.join(", ")
         ));
     }

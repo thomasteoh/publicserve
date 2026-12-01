@@ -37,6 +37,12 @@ pub fn routes() -> Router<AppState> {
         .route("/o/{org}/s/{space}/r/{report}/versions", post(new_version).layer(upload_limit))
         .route("/o/{org}/s/{space}/r/{report}/versions/{version}/promote", post(promote))
         .route("/o/{org}/s/{space}/r/{report}/archive", post(toggle_archive))
+        .route("/o/{org}/s/{space}/r/{report}/title", post(rename_title))
+        .route("/o/{org}/s/{space}/r/{report}/slug", post(change_slug))
+        .route("/o/{org}/s/{space}/r/{report}/move", get(move_preview).post(move_report))
+        .route("/o/{org}/s/{space}/r/{report}/versions/{version}/withdraw", post(withdraw))
+        .route("/o/{org}/s/{space}/rename", post(rename_space))
+        .route("/o/{org}/s/{space}/delete", post(delete_space))
 }
 
 async fn index(
@@ -98,6 +104,26 @@ async fn index(
                         label { "File" } input type="file" name="file" required accept=".html,.htm,.zip";
                         label { "Entry point (only if the zip has several top-level HTML files)" } input type="text" name="entrypoint";
                         button type="submit" { "Publish" }
+                    }
+                }
+            }
+            @if s.org.is_admin() {
+                details {
+                    summary { "Space settings" }
+                    div.card {
+                        form.inline method="post" action={ (base) "/rename" } {
+                            (ui::csrf(&user))
+                            label { "Name" input type="text" name="name" value=(s.name) required maxlength="100"; }
+                            button.secondary type="submit" { "Rename" }
+                        }
+                        @if reports.is_empty() {
+                            form method="post" action={ (base) "/delete" } {
+                                (ui::csrf(&user))
+                                button.danger type="submit" { "Delete this space" }
+                            }
+                        } @else {
+                            p.muted { "A space can be deleted once it has no reports." }
+                        }
                     }
                 }
             }
@@ -297,13 +323,10 @@ async fn upload_new(
     if title.is_empty() {
         return Err(bad("Give the report a title."));
     }
-    let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM reports WHERE space_id = ? AND slug = ?)")
-        .bind(&s.id)
-        .bind(&slug)
-        .fetch_one(&state.db.r)
-        .await?;
-    if exists {
-        return Err(bad(format!("This space already has a report called {slug}. Upload a new version on its page.")));
+    if slug_taken(&state.db.r, &s.id, &slug).await? {
+        return Err(bad(format!(
+            "The slug {slug} is in use in this space, by a report or as an old name of one. Upload a new version on that report's page."
+        )));
     }
     let entry = form.field("entrypoint").trim().to_string();
     let (file, filename) = form.file.ok_or_else(|| bad("Choose a file to upload."))?;
@@ -350,27 +373,49 @@ async fn view(
     user: CurrentUser,
     Path((org, space, report)): Path<(String, String, String)>,
     Query(q): Query<ViewQuery>,
-) -> AppResult<Markup> {
+) -> AppResult<Response> {
     let s = space_ctx(&state.db.r, &user.id, &org, &space).await?;
-    let (report_id, title, current, archived): (String, String, Option<String>, Option<i64>) = sqlx::query_as(
+    let found: Option<(String, String, Option<String>, Option<i64>)> = sqlx::query_as(
         "SELECT id, title, current_version_id, archived_at FROM reports WHERE space_id = ? AND slug = ?",
     )
     .bind(&s.id)
     .bind(&report)
     .fetch_optional(&state.db.r)
-    .await?
-    .ok_or(AppError::NotFound)?;
-    let versions: Vec<(String, i64, String, i64, i64, String, String)> = sqlx::query_as(
-        "SELECT v.id, v.created_at, v.entrypoint, v.file_count, v.total_bytes, v.warnings, COALESCE(u.email, v.created_by) \
+    .await?;
+    let Some((report_id, title, current, archived)) = found else {
+        // Renamed reports keep their old URLs working.
+        let renamed: Option<String> = sqlx::query_scalar(
+            "SELECT r.slug FROM report_aliases a JOIN reports r ON r.id = a.report_id WHERE a.space_id = ? AND a.slug = ?",
+        )
+        .bind(&s.id)
+        .bind(&report)
+        .fetch_optional(&state.db.r)
+        .await?;
+        let slug = renamed.ok_or(AppError::NotFound)?;
+        let suffix = q.v.as_deref().map(|v| format!("?v={v}")).unwrap_or_default();
+        return Ok(Redirect::permanent(&format!("{}/r/{slug}{suffix}", s.base())).into_response());
+    };
+    let versions: Vec<(String, i64, String, i64, i64, String, String, Option<i64>)> = sqlx::query_as(
+        "SELECT v.id, v.created_at, v.entrypoint, v.file_count, v.total_bytes, v.warnings, \
+           COALESCE(u.display_name, u.email, v.created_by), v.withdrawn_at \
          FROM versions v LEFT JOIN users u ON u.id = v.created_by \
          WHERE v.report_id = ? AND v.status = 'committed' ORDER BY v.created_at DESC, v.id DESC",
     )
     .bind(&report_id)
     .fetch_all(&state.db.r)
     .await?;
+    let other_spaces: Vec<(String, String)> = if s.org.is_admin() {
+        sqlx::query_as("SELECT slug, name FROM spaces WHERE org_id = ? AND id != ? ORDER BY name")
+            .bind(&s.org.id)
+            .bind(&s.id)
+            .fetch_all(&state.db.r)
+            .await?
+    } else {
+        Vec::new()
+    };
 
     let shown = match q.v.as_deref() {
-        Some(v) => Some(versions.iter().find(|x| x.0 == v).ok_or(AppError::NotFound)?),
+        Some(v) => Some(versions.iter().find(|x| x.0 == v && x.7.is_none()).ok_or(AppError::NotFound)?),
         None => current.as_deref().and_then(|c| versions.iter().find(|x| x.0 == c)),
     };
     let base = format!("{}/r/{}", s.base(), report);
@@ -404,16 +449,30 @@ async fn view(
                             tr { th { "Published" } th { "By" } th { "Files" } th { "" } }
                             @for v in &versions {
                                 tr {
-                                    td { a href={ (base) "?v=" (v.0) } { (ui::fmt_time(v.1)) } }
+                                    td {
+                                        @if v.7.is_some() { span.muted { (ui::fmt_time(v.1)) } }
+                                        @else { a href={ (base) "?v=" (v.0) } { (ui::fmt_time(v.1)) } }
+                                    }
                                     td { (v.6) }
                                     td { (v.3) " · " (ui::fmt_bytes(v.4)) @if v.5 != "[]" { " " span.badge.warn { "warnings" } } }
                                     td.actions {
-                                        @if Some(&v.0) == current.as_ref() {
+                                        @if v.7.is_some() {
+                                            span.badge { "withdrawn" }
+                                        } @else if Some(&v.0) == current.as_ref() {
                                             span.badge.ok { "current" }
-                                        } @else if s.can_publish() {
-                                            form method="post" action={ (base) "/versions/" (v.0) "/promote" } {
-                                                (ui::csrf(&user))
-                                                button.secondary type="submit" { "Make current" }
+                                        } @else {
+                                            @if s.can_publish() {
+                                                form method="post" action={ (base) "/versions/" (v.0) "/promote" } {
+                                                    (ui::csrf(&user))
+                                                    button.secondary type="submit" { "Make current" }
+                                                }
+                                            }
+                                            @if s.can_manage() {
+                                                " "
+                                                form method="post" action={ (base) "/versions/" (v.0) "/withdraw" } {
+                                                    (ui::csrf(&user))
+                                                    button.danger type="submit" { "Withdraw" }
+                                                }
                                             }
                                         }
                                     }
@@ -428,6 +487,28 @@ async fn view(
                                 label { "Entry point" input type="text" name="entrypoint" placeholder="optional"; }
                                 label { "Make current" input type="checkbox" name="promote" value="1" checked; }
                                 button type="submit" { "Publish" }
+                            }
+                        }
+                        @if s.can_publish() {
+                            h2 { "Manage" }
+                            form.inline method="post" action={ (base) "/title" } {
+                                (ui::csrf(&user))
+                                label { "Title" input type="text" name="title" value=(title) required maxlength="200"; }
+                                button.secondary type="submit" { "Rename" }
+                            }
+                        }
+                        @if s.can_manage() {
+                            form.inline method="post" action={ (base) "/slug" } {
+                                (ui::csrf(&user))
+                                label { "Slug" input type="text" name="slug" value=(report) required pattern="[a-z0-9][a-z0-9-]{1,39}"; }
+                                button.secondary type="submit" { "Change" }
+                                span.muted { "The old slug keeps working for links and the publish API." }
+                            }
+                        }
+                        @if !other_spaces.is_empty() {
+                            form.inline method="get" action={ (base) "/move" } {
+                                label { "Move to space" select name="to" { @for (sl, nm) in &other_spaces { option value=(sl) { (nm) } } } }
+                                button.secondary type="submit" { "Review move" }
                             }
                         }
                         @if s.can_manage() {
@@ -445,7 +526,8 @@ async fn view(
                 main { p.muted { "No version has been published yet." } }
             }
         },
-    ))
+    )
+    .into_response())
 }
 
 async fn report_id_for(state: &AppState, s: &SpaceCtx, slug: &str) -> AppResult<String> {
@@ -528,4 +610,338 @@ async fn toggle_archive(
     .await?;
     tx.commit().await?;
     Ok(Redirect::to(&format!("{}/r/{report}", s.base())).into_response())
+}
+
+/// A slug is taken if a report uses it or keeps it as an alias.
+pub async fn slug_taken<'e, E: sqlx::SqliteExecutor<'e>>(db: E, space_id: &str, slug: &str) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM reports WHERE space_id = ?1 AND slug = ?2) \
+         OR EXISTS (SELECT 1 FROM report_aliases WHERE space_id = ?1 AND slug = ?2)",
+    )
+    .bind(space_id)
+    .bind(slug)
+    .fetch_one(db)
+    .await
+}
+
+#[derive(Deserialize)]
+struct TitleForm {
+    #[serde(rename = "_csrf")]
+    csrf: String,
+    title: String,
+}
+
+async fn rename_title(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    client: Client,
+    Path((org, space, report)): Path<(String, String, String)>,
+    Form(f): Form<TitleForm>,
+) -> AppResult<Response> {
+    let s = space_ctx(&state.db.r, &user.id, &org, &space).await?;
+    if !s.can_publish() {
+        return Err(AppError::NotFound);
+    }
+    user.check_csrf(&f.csrf)?;
+    let title = f.title.trim();
+    if title.is_empty() || title.chars().count() > 200 {
+        return Err(bad("Titles need 1 to 200 characters."));
+    }
+    let report_id = report_id_for(&state, &s, &report).await?;
+    let mut tx = state.db.w.begin().await?;
+    let old: String =
+        sqlx::query_scalar("SELECT title FROM reports WHERE id = ?").bind(&report_id).fetch_one(&mut *tx).await?;
+    sqlx::query("UPDATE reports SET title = ? WHERE id = ?").bind(title).bind(&report_id).execute(&mut *tx).await?;
+    audit::append(
+        &mut tx,
+        &state.keys,
+        &user.actor(&client),
+        Event::ok(&s.org.id, "report.renamed").target("report", &report_id).detail(json!({"from": old, "to": title})),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Redirect::to(&format!("{}/r/{report}", s.base())).into_response())
+}
+
+#[derive(Deserialize)]
+struct SlugForm {
+    #[serde(rename = "_csrf")]
+    csrf: String,
+    slug: String,
+}
+
+async fn change_slug(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    client: Client,
+    Path((org, space, report)): Path<(String, String, String)>,
+    Form(f): Form<SlugForm>,
+) -> AppResult<Response> {
+    let s = space_ctx(&state.db.r, &user.id, &org, &space).await?;
+    if !s.can_manage() {
+        return Err(AppError::NotFound);
+    }
+    user.check_csrf(&f.csrf)?;
+    let new = f.slug.trim().to_lowercase();
+    if !crate::web::valid_slug(&new) {
+        return Err(bad("Slugs need 2 to 40 lowercase letters, digits or hyphens."));
+    }
+    let report_id = report_id_for(&state, &s, &report).await?;
+    if new == report {
+        return Ok(Redirect::to(&format!("{}/r/{report}", s.base())).into_response());
+    }
+    let mut tx = state.db.w.begin().await?;
+    // Taking back one of this report's own old slugs is fine.
+    sqlx::query("DELETE FROM report_aliases WHERE space_id = ? AND slug = ? AND report_id = ?")
+        .bind(&s.id)
+        .bind(&new)
+        .bind(&report_id)
+        .execute(&mut *tx)
+        .await?;
+    if slug_taken(&mut *tx, &s.id, &new).await? {
+        return Err(bad(format!("The slug {new} is in use in this space, by a report or as an old name of one.")));
+    }
+    sqlx::query("UPDATE reports SET slug = ? WHERE id = ?").bind(&new).bind(&report_id).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO report_aliases (space_id, slug, report_id, created_at) VALUES (?,?,?,?)")
+        .bind(&s.id)
+        .bind(&report)
+        .bind(&report_id)
+        .bind(now())
+        .execute(&mut *tx)
+        .await?;
+    audit::append(
+        &mut tx,
+        &state.keys,
+        &user.actor(&client),
+        Event::ok(&s.org.id, "report.slug_changed")
+            .target("report", &report_id)
+            .detail(json!({"from": report, "to": new})),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Redirect::to(&format!("{}/r/{new}", s.base())).into_response())
+}
+
+async fn withdraw(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    client: Client,
+    Path((org, space, report, version)): Path<(String, String, String, String)>,
+    Form(f): Form<CsrfForm>,
+) -> AppResult<Response> {
+    let s = space_ctx(&state.db.r, &user.id, &org, &space).await?;
+    if !s.can_manage() {
+        return Err(AppError::NotFound);
+    }
+    user.check_csrf(&f.csrf)?;
+    let report_id = report_id_for(&state, &s, &report).await?;
+    let mut tx = state.db.w.begin().await?;
+    let current: Option<String> = sqlx::query_scalar("SELECT current_version_id FROM reports WHERE id = ?")
+        .bind(&report_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    if current.as_deref() == Some(version.as_str()) {
+        return Err(bad("That's the current version. Make another version current first."));
+    }
+    let n = sqlx::query(
+        "UPDATE versions SET withdrawn_at = ? WHERE id = ? AND report_id = ? AND status = 'committed' AND withdrawn_at IS NULL",
+    )
+    .bind(now())
+    .bind(&version)
+    .bind(&report_id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if n == 0 {
+        return Err(AppError::NotFound);
+    }
+    audit::append(
+        &mut tx,
+        &state.keys,
+        &user.actor(&client),
+        Event::ok(&s.org.id, "version.withdrawn").target("version", &version).detail(json!({"report": report_id})),
+    )
+    .await?;
+    tx.commit().await?;
+    // Rows stay so audit references resolve; the content goes.
+    state.store.delete_version(&version).await;
+    Ok(Redirect::to(&format!("{}/r/{report}", s.base())).into_response())
+}
+
+#[derive(Deserialize)]
+struct MoveQuery {
+    to: String,
+}
+
+/// Who can read the report now versus after the move. Org admins see every space
+/// either way, so only space members differ.
+async fn access_change(state: &AppState, from_space: &str, to_space: &str) -> sqlx::Result<(Vec<String>, Vec<String>)> {
+    let q = "SELECT COALESCE(u.display_name, u.email) FROM space_members sm JOIN users u ON u.id = sm.user_id \
+             WHERE sm.space_id = ?1 AND sm.user_id NOT IN (SELECT user_id FROM space_members WHERE space_id = ?2) \
+             AND sm.user_id NOT IN (SELECT user_id FROM org_members m JOIN spaces s ON s.org_id = m.org_id \
+                                     WHERE s.id = ?1 AND m.role = 'admin') ORDER BY 1";
+    let lose = sqlx::query_scalar(q).bind(from_space).bind(to_space).fetch_all(&state.db.r).await?;
+    let gain = sqlx::query_scalar(q).bind(to_space).bind(from_space).fetch_all(&state.db.r).await?;
+    Ok((gain, lose))
+}
+
+async fn target_space(state: &AppState, s: &SpaceCtx, to: &str) -> AppResult<(String, String)> {
+    if !s.org.is_admin() || to == s.slug {
+        return Err(AppError::NotFound);
+    }
+    sqlx::query_as("SELECT id, name FROM spaces WHERE org_id = ? AND slug = ?")
+        .bind(&s.org.id)
+        .bind(to)
+        .fetch_optional(&state.db.r)
+        .await?
+        .ok_or(AppError::NotFound)
+}
+
+async fn move_preview(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path((org, space, report)): Path<(String, String, String)>,
+    Query(q): Query<MoveQuery>,
+) -> AppResult<Markup> {
+    let s = space_ctx(&state.db.r, &user.id, &org, &space).await?;
+    let (to_id, to_name) = target_space(&state, &s, &q.to).await?;
+    let report_id = report_id_for(&state, &s, &report).await?;
+    let title: String =
+        sqlx::query_scalar("SELECT title FROM reports WHERE id = ?").bind(&report_id).fetch_one(&state.db.r).await?;
+    let (gain, lose) = access_change(&state, &s.id, &to_id).await?;
+    let clash = slug_taken(&state.db.r, &to_id, &report).await?;
+    let tokens: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM api_tokens WHERE space_id = ? AND revoked_at IS NULL AND expires_at > ?",
+    )
+    .bind(&s.id)
+    .bind(now())
+    .fetch_one(&state.db.r)
+    .await?;
+    Ok(ui::page(
+        "Move report",
+        Some(&user),
+        html! {
+            div.crumbs { a href={ "/o/" (s.org.slug) } { (s.org.name) } " / " a href=(s.base()) { (s.name) } " / move" }
+            h1 { "Move " (title) " to " (to_name) }
+            @if clash {
+                div.notice.warn { (to_name) " already uses the slug " code { (report) } ". Change this report's slug first." }
+            } @else {
+                div.card {
+                    h2 { "Will gain access" }
+                    @if gain.is_empty() { p.muted { "Nobody." } } @else { ul { @for g in &gain { li { (g) } } } }
+                    h2 { "Will lose access" }
+                    @if lose.is_empty() { p.muted { "Nobody." } } @else { ul { @for l in &lose { li { (l) } } } }
+                    p.muted { "Org admins keep access either way. Old links to this report stop working, because the space is part of the URL." }
+                    @if tokens > 0 {
+                        div.notice.warn { (tokens) " publish tokens are bound to " (s.name) ". Pipelines using them will create a new report there instead of updating this one." }
+                    }
+                    form method="post" action={ (s.base()) "/r/" (report) "/move" } {
+                        (ui::csrf(&user))
+                        input type="hidden" name="to" value=(q.to);
+                        button.danger type="submit" { "Move it" }
+                    }
+                }
+            }
+        },
+    ))
+}
+
+#[derive(Deserialize)]
+struct MoveForm {
+    #[serde(rename = "_csrf")]
+    csrf: String,
+    to: String,
+}
+
+async fn move_report(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    client: Client,
+    Path((org, space, report)): Path<(String, String, String)>,
+    Form(f): Form<MoveForm>,
+) -> AppResult<Response> {
+    let s = space_ctx(&state.db.r, &user.id, &org, &space).await?;
+    user.check_csrf(&f.csrf)?;
+    let (to_id, _) = target_space(&state, &s, &f.to).await?;
+    let report_id = report_id_for(&state, &s, &report).await?;
+    let (gain, lose) = access_change(&state, &s.id, &to_id).await?;
+    let mut tx = state.db.w.begin().await?;
+    if slug_taken(&mut *tx, &to_id, &report).await? {
+        return Err(bad("The target space already uses this slug. Change the slug first."));
+    }
+    sqlx::query("DELETE FROM report_aliases WHERE report_id = ?").bind(&report_id).execute(&mut *tx).await?;
+    sqlx::query("UPDATE reports SET space_id = ? WHERE id = ?").bind(&to_id).bind(&report_id).execute(&mut *tx).await?;
+    audit::append(
+        &mut tx,
+        &state.keys,
+        &user.actor(&client),
+        Event::ok(&s.org.id, "report.moved").target("report", &report_id).detail(json!({
+            "from": s.id, "to": to_id, "gained": gain, "lost": lose,
+        })),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Redirect::to(&format!("/o/{}/s/{}/r/{report}", s.org.slug, f.to)).into_response())
+}
+
+#[derive(Deserialize)]
+struct SpaceNameForm {
+    #[serde(rename = "_csrf")]
+    csrf: String,
+    name: String,
+}
+
+async fn rename_space(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    client: Client,
+    Path((org, space)): Path<(String, String)>,
+    Form(f): Form<SpaceNameForm>,
+) -> AppResult<Response> {
+    let s = space_ctx(&state.db.r, &user.id, &org, &space).await?;
+    s.org.require_admin()?;
+    user.check_csrf(&f.csrf)?;
+    let name = f.name.trim();
+    if name.is_empty() || name.chars().count() > 100 {
+        return Err(bad("Space names need 1 to 100 characters."));
+    }
+    let mut tx = state.db.w.begin().await?;
+    sqlx::query("UPDATE spaces SET name = ? WHERE id = ?").bind(name).bind(&s.id).execute(&mut *tx).await?;
+    audit::append(
+        &mut tx,
+        &state.keys,
+        &user.actor(&client),
+        Event::ok(&s.org.id, "space.renamed").target("space", &s.id).detail(json!({"from": s.name, "to": name})),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Redirect::to(&s.base()).into_response())
+}
+
+async fn delete_space(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    client: Client,
+    Path((org, space)): Path<(String, String)>,
+    Form(f): Form<CsrfForm>,
+) -> AppResult<Response> {
+    let s = space_ctx(&state.db.r, &user.id, &org, &space).await?;
+    s.org.require_admin()?;
+    user.check_csrf(&f.csrf)?;
+    let mut tx = state.db.w.begin().await?;
+    let reports: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM reports WHERE space_id = ?").bind(&s.id).fetch_one(&mut *tx).await?;
+    if reports > 0 {
+        return Err(bad("Only empty spaces can be deleted. Move or archive its reports elsewhere first."));
+    }
+    sqlx::query("DELETE FROM spaces WHERE id = ?").bind(&s.id).execute(&mut *tx).await?;
+    audit::append(
+        &mut tx,
+        &state.keys,
+        &user.actor(&client),
+        Event::ok(&s.org.id, "space.deleted").target("space", &s.id).detail(json!({"slug": s.slug, "name": s.name})),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Redirect::to(&format!("/o/{}", s.org.slug)).into_response())
 }

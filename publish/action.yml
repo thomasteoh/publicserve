@@ -1,0 +1,76 @@
+name: Publish to PublicServe
+description: Publish a rendered HTML report or zipped site to a PublicServe space.
+branding:
+  icon: upload-cloud
+  color: blue
+
+inputs:
+  url:
+    description: Base URL of your PublicServe instance, such as https://reports.example.com
+    required: true
+  token:
+    description: Publish token for the target space. Store it as a secret.
+    required: true
+  slug:
+    description: Report slug. Creates the report if it doesn't exist.
+    required: true
+  file:
+    description: Path to a self-contained .html file or a .zip of a rendered site.
+    required: true
+  title:
+    description: Report title, used when the report is created.
+    required: false
+  promote:
+    description: Make this version current. Set to "false" to publish a draft.
+    required: false
+    default: "true"
+  entrypoint:
+    description: Entry page inside a zip, if it has several top-level HTML files.
+    required: false
+
+outputs:
+  version-id:
+    description: Id of the published version.
+    value: ${{ steps.publish.outputs.version-id }}
+  url:
+    description: Viewer URL for the published version.
+    value: ${{ steps.publish.outputs.url }}
+
+runs:
+  using: composite
+  steps:
+    - id: publish
+      shell: bash
+      env:
+        PS_URL: ${{ inputs.url }}
+        PS_TOKEN: ${{ inputs.token }}
+        PS_SLUG: ${{ inputs.slug }}
+        PS_FILE: ${{ inputs.file }}
+        PS_TITLE: ${{ inputs.title }}
+        PS_PROMOTE: ${{ inputs.promote }}
+        PS_ENTRY: ${{ inputs.entrypoint }}
+      run: |
+        set -euo pipefail
+        echo "::add-mask::$PS_TOKEN"
+        [ -f "$PS_FILE" ] || { echo "::error::No file at $PS_FILE"; exit 1; }
+        case "${PS_FILE,,}" in
+          *.zip) ct=application/zip ;;
+          *.html|*.htm) ct=text/html ;;
+          *) echo "::error::$PS_FILE must be .html, .htm or .zip"; exit 1 ;;
+        esac
+        args=(-sS -X POST "${PS_URL%/}/api/v1/reports/${PS_SLUG}/versions"
+              -H "Authorization: Bearer $PS_TOKEN" -H "Content-Type: $ct"
+              -H "X-PublicServe-Promote: $PS_PROMOTE"
+              --data-binary "@$PS_FILE" -o response.json -w '%{http_code}')
+        [ -n "$PS_TITLE" ] && args+=(-H "X-PublicServe-Title: $PS_TITLE")
+        [ -n "$PS_ENTRY" ] && args+=(-H "X-PublicServe-Entrypoint: $PS_ENTRY")
+        status=$(curl "${args[@]}")
+        if [ "$status" != "201" ]; then
+          echo "::error::PublicServe returned HTTP $status: $(jq -r '.error // .' response.json 2>/dev/null || cat response.json)"
+          exit 1
+        fi
+        jq -r '.warnings[]? | "::warning::" + .' response.json
+        echo "version-id=$(jq -r .version_id response.json)" >> "$GITHUB_OUTPUT"
+        echo "url=$(jq -r .url response.json)" >> "$GITHUB_OUTPUT"
+        echo "Published $(jq -r '.file_count' response.json) files: $(jq -r .url response.json)" >> "$GITHUB_STEP_SUMMARY"
+        rm -f response.json

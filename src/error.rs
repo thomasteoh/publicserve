@@ -36,8 +36,8 @@ impl IntoResponse for AppError {
                 "Too many requests. Wait a few minutes and try again.".to_string(),
             ),
             AppError::Internal(e) => {
-                let id = crate::db::new_id();
-                tracing::error!(error = ?e, error_id = %id, "internal error");
+                let id = crate::web::current_request_id();
+                tracing::error!(error = ?e, request_id = %id, "internal error");
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "Something went wrong",

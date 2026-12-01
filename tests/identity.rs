@@ -261,3 +261,71 @@ async fn app_pages_carry_a_strict_csp() {
     assert!(!csp.contains("script-src"), "the app UI runs no script");
     assert_eq!(r.header("x-frame-options"), Some("DENY"));
 }
+
+// --- Phase 3 ----------------------------------------------------------------
+
+#[tokio::test]
+async fn housekeeping_removes_stale_tokens_and_sessions() {
+    let t = TestApp::new().await;
+    let _root = t.login(BOOTSTRAP).await;
+    let old = publicserve::db::now() - 30 * 86400;
+    sqlx::query("UPDATE login_tokens SET expires_at = ?, used_at = ?")
+        .bind(old)
+        .bind(old)
+        .execute(&t.state.db.w)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO sessions (id, token_hash, user_id, csrf_token, created_at, last_seen_at, expires_at) \
+                 SELECT 'old', x'00', id, 'c', ?1, ?1, ?1 FROM users LIMIT 1",
+    )
+    .bind(old)
+    .execute(&t.state.db.w)
+    .await
+    .unwrap();
+    publicserve::jobs::run(&t.state, "housekeeping").await.unwrap();
+    let tokens: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM login_tokens").fetch_one(&t.state.db.r).await.unwrap();
+    let sessions: Vec<String> = sqlx::query_scalar("SELECT id FROM sessions").fetch_all(&t.state.db.r).await.unwrap();
+    assert_eq!(tokens, 0);
+    assert_eq!(sessions.len(), 1, "the live session stays");
+    assert_ne!(sessions[0], "old");
+}
+
+#[tokio::test]
+async fn audit_verification_job_flags_tampering_to_platform_admins() {
+    let t = TestApp::new().await;
+    let (mut root, _ada, _bob) = onboard(&t).await;
+    publicserve::jobs::run(&t.state, "audit-verify").await.unwrap();
+    assert!(!t.get(&mut root, "/admin").await.text().contains("Audit verification failed"));
+    sqlx::query("DROP TRIGGER audit_no_update").execute(&t.state.db.w).await.unwrap();
+    sqlx::query("UPDATE audit_events SET action = 'x' WHERE seq = 2").execute(&t.state.db.w).await.unwrap();
+    publicserve::jobs::run(&t.state, "audit-verify").await.unwrap();
+    assert!(t.get(&mut root, "/admin").await.text().contains("Audit verification failed"));
+}
+
+#[tokio::test]
+async fn disabling_a_user_ends_sessions_and_blocks_sign_in() {
+    let t = TestApp::new().await;
+    let (mut root, _ada, mut bob) = onboard(&t).await;
+    let page = t.get(&mut root, "/admin/users?email=bob%40acme.test").await.text();
+    assert!(page.contains("bob@acme.test"));
+    let bob_id = user_id(&t, "bob@acme.test").await;
+    let csrf = t.csrf(&mut root).await;
+    let r =
+        t.post(&mut root, &format!("/admin/users/{bob_id}/status"), &[("_csrf", &csrf), ("status", "disabled")]).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    assert_eq!(t.get(&mut bob, "/").await.status, StatusCode::SEE_OTHER, "session gone");
+    let before = t.mail_count();
+    t.post(&mut Browser::default(), "/login", &[("email", "bob@acme.test")]).await;
+    assert_eq!(t.mail_count(), before, "no sign-in link for a disabled user");
+    // Re-enable restores sign-in.
+    t.post(&mut root, &format!("/admin/users/{bob_id}/status"), &[("_csrf", &csrf), ("status", "active")]).await;
+    t.login("bob@acme.test").await;
+}
+
+#[tokio::test]
+async fn org_admins_cannot_use_platform_user_lookup() {
+    let t = TestApp::new().await;
+    let (_root, mut ada, _bob) = onboard(&t).await;
+    assert_eq!(t.get(&mut ada, "/admin/users?email=bob%40acme.test").await.status, StatusCode::NOT_FOUND);
+}
