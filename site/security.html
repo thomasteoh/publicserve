@@ -95,6 +95,13 @@
     <p>Sessions live on the server. The browser holds a random token in an <code>HttpOnly</code>, <code>Secure</code>, <code>SameSite=Lax</code> cookie with the <code>__Host-</code> prefix; the database holds only its hash. Every form carries a CSRF token, and every state-changing request must come from PublicServe's own origin.</p>
     <p>The first platform admin is the address set in <code>PUBLICSERVE_BOOTSTRAP_ADMIN_EMAIL</code>. Nobody else can sign in until that account exists, so there's no race to register first.</p>
 
+    <h2>Two-step sign-in and identity providers</h2>
+    <ul>
+      <li><strong>Authenticator apps.</strong> Anyone can turn on a second step: a 6-digit code (TOTP) after the email link. Secrets are sealed under the master key and resealed when it rotates. Each code works once, and ten single-use recovery codes are stored only as hashes. Organisations can require it for their admins; the operator can require it for platform admins. A session that still owes the second step can do nothing but complete it or sign out.</li>
+      <li><strong>OpenID Connect providers</strong> such as Microsoft Entra ID and Google sign people in to accounts that already exist. The flow uses PKCE, a one-time state bound to the browser, and a nonce. ID tokens are checked against the provider's published keys, issuer, audience and expiry. A provider account is matched by email only the first time, and only if the provider says the email is verified, or the operator trusts that provider's directory. After that it's matched by the provider's own subject id. Redirects from the provider's endpoints aren't followed.</li>
+      <li><strong>Strict browser binding</strong>, an organisation setting, makes sign-in links work only in the browser that requested them.</li>
+    </ul>
+
     <h2>The audit log is tamper-evident</h2>
     <p>Each organisation has its own chain of events, and the platform has one. Every event's HMAC covers the previous event's HMAC and the event itself. Events are written in the same transaction as the change they describe, so a change can't happen without its record. Database triggers refuse updates and deletes on the audit table.</p>
     <p><code>publicserve audit-verify</code> walks every chain and reports the first break. Org admins and auditors can export their chain as JSON Lines and verify it offline. Reading and exporting the log are themselves audit events.</p>
@@ -113,7 +120,7 @@
     <h2>What it doesn't protect against</h2>
     <ul>
       <li><strong>Anyone who can read a report can copy it.</strong> Save as, view source, screenshots and photographs all work. No product setting changes that.</li>
-      <li><strong>Email account takeover.</strong> Whoever controls a person's mailbox can sign in as them. That's the cost of magic links. A second factor isn't built yet.</li>
+      <li><strong>Email account takeover,</strong> for people without two-step sign-in. Whoever controls their mailbox can sign in as them. Two-step sign-in closes this, and organisations can require it for admins.</li>
       <li><strong>Someone holding both the database and the master key</strong> can rewrite the audit log and re-chain it. The chain proves nothing was changed without the key. The daily digest narrows this: org admins get an emailed fingerprint of the latest event each day, so a rewrite has to get past copies the attacker doesn't control.</li>
       <li><strong>Browser sandbox bugs</strong>, unless you use a separate content domain. Without one, the iframe sandbox is the only barrier between report code and the app's origin.</li>
       <li><strong>Reports that need localStorage or cookies</strong> break under the sandbox, because those APIs throw instead of failing quietly. PublicServe warns at upload when a report's script mentions them.</li>

@@ -36,13 +36,17 @@ pub struct Config {
     /// Extra S3 or Azure endpoints sources may use (for MinIO, R2, sovereign
     /// clouds, emulators). Sources can otherwise only reach AWS and Azure public endpoints.
     pub source_endpoints: Vec<String>,
+    /// Platform admins must use a second factor.
+    pub require_mfa_platform_admins: bool,
+    /// OpenID Connect providers people can sign in with.
+    pub oidc: Vec<crate::oidc::Provider>,
     /// Object store URL for report files. `None` means `<data_dir>/content` on local disk.
     pub store_url: Option<String>,
     pub dev: bool,
 }
 
 /// Reads `NAME`, or the contents of the file named by `NAME_FILE`.
-fn var(name: &str) -> anyhow::Result<Option<String>> {
+pub(crate) fn var(name: &str) -> anyhow::Result<Option<String>> {
     if let Ok(v) = std::env::var(name) {
         let v = v.trim().to_string();
         return Ok(if v.is_empty() { None } else { Some(v) });
@@ -159,6 +163,11 @@ impl Config {
         Ok(Config {
             content_origin,
             store_url: var("PUBLICSERVE_STORE")?,
+            require_mfa_platform_admins: matches!(
+                var("PUBLICSERVE_REQUIRE_MFA_PLATFORM_ADMINS")?.as_deref(),
+                Some("1" | "true" | "yes")
+            ),
+            oidc: crate::oidc::providers_from_env(dev)?,
             source_endpoints: match var("PUBLICSERVE_SOURCE_ENDPOINTS")? {
                 Some(v) => v
                     .split([',', ' '])

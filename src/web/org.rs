@@ -31,6 +31,7 @@ pub fn routes() -> Router<AppState> {
         .route("/o/{org}/settings", get(settings_page).post(save_settings))
         .route("/o/{org}/settings/sharing", post(save_sharing))
         .route("/o/{org}/settings/records", post(save_records))
+        .route("/o/{org}/settings/signin", post(save_signin))
         .route("/o/{org}/settings/revoke-grants", post(revoke_all_grants))
         .route("/o/{org}/settings/revoke-links", post(revoke_all_links))
         .route("/o/{org}/audit", get(audit_page))
@@ -478,6 +479,7 @@ async fn settings_page(
     let sh = sharing(&state.db.r, &org.id).await?;
     let (live_grants, live_links) = live_shares(&state.db.r, &org.id).await?;
     let (retention, digest) = records(&state.db.r, &org.id).await?;
+    let (strict, require_mfa) = signin(&state.db.r, &org.id).await?;
     Ok(ui::page(
         "Settings",
         Some(&user),
@@ -499,6 +501,17 @@ async fn settings_page(
                     label for="hosts" { "One https origin per line" }
                     textarea #hosts name="content_hosts" rows="5" placeholder="https://cdn.plot.ly" { (hosts.join("\n")) }
                     button type="submit" { "Save" }
+                }
+            }
+            div.card {
+                h2 { "Sign-in" }
+                form.stack method="post" action={ "/o/" (org.slug) "/settings/signin" } {
+                    (ui::csrf(&user))
+                    label { input type="checkbox" name="require_mfa_admins" value="1" checked[require_mfa]; " Org admins must use two-step sign-in (an authenticator app)" }
+                    p.muted { "Admins without it set up are asked to set it up the next time they use PublicServe, including you." }
+                    label { input type="checkbox" name="strict_link_browser" value="1" checked[strict]; " Sign-in links only work in the browser that asked for them" }
+                    p.muted { "Stops a forwarded or intercepted link from being used elsewhere. People who ask on a laptop and open the email on their phone will need to ask again from the phone." }
+                    button type="submit" { "Save sign-in settings" }
                 }
             }
             div.card {
@@ -841,6 +854,62 @@ async fn save_records(
             "from": {"audit_retention_days": old_days, "daily_digest": old_digest},
             "to": {"audit_retention_days": days, "daily_digest": digest},
             "severity": if weakened { "high" } else { "normal" },
+        })),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Redirect::to(&format!("/o/{}/settings", org.slug)).into_response())
+}
+
+// --- Sign-in policy --------------------------------------------------------------
+
+async fn signin(pool: &sqlx::SqlitePool, org_id: &str) -> sqlx::Result<(bool, bool)> {
+    Ok(sqlx::query_as("SELECT strict_link_browser, require_mfa_admins FROM org_settings WHERE org_id = ?")
+        .bind(org_id)
+        .fetch_optional(pool)
+        .await?
+        .unwrap_or((false, false)))
+}
+
+#[derive(Deserialize)]
+struct SigninForm {
+    #[serde(rename = "_csrf")]
+    csrf: String,
+    strict_link_browser: Option<String>,
+    require_mfa_admins: Option<String>,
+}
+
+async fn save_signin(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    client: Client,
+    Path(slug): Path<String>,
+    Form(f): Form<SigninForm>,
+) -> AppResult<Response> {
+    let org = org_ctx(&state.db.r, &user.id, &slug).await?;
+    org.require_admin()?;
+    user.check_csrf(&f.csrf)?;
+    let (old_strict, old_mfa) = signin(&state.db.r, &org.id).await?;
+    let (strict, require) = (f.strict_link_browser.is_some(), f.require_mfa_admins.is_some());
+    let mut tx = state.db.w.begin().await?;
+    sqlx::query(
+        "INSERT INTO org_settings (org_id, strict_link_browser, require_mfa_admins) VALUES (?,?,?) \
+         ON CONFLICT (org_id) DO UPDATE SET strict_link_browser = excluded.strict_link_browser, require_mfa_admins = excluded.require_mfa_admins",
+    )
+    .bind(&org.id)
+    .bind(strict)
+    .bind(require)
+    .execute(&mut *tx)
+    .await?;
+    audit::append(
+        &mut tx,
+        &state.keys,
+        &user.actor(&client),
+        Event::ok(&org.id, "org.settings_changed").target("org", &org.id).detail(json!({
+            "setting": "signin",
+            "from": {"strict_link_browser": old_strict, "require_mfa_admins": old_mfa},
+            "to": {"strict_link_browser": strict, "require_mfa_admins": require},
+            "severity": if (old_strict && !strict) || (old_mfa && !require) { "high" } else { "normal" },
         })),
     )
     .await?;

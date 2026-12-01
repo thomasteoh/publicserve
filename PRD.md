@@ -59,7 +59,7 @@ What we dropped and why:
 - Payments, plans or usage limits per customer.
 - Rendering. PublicServe hosts output. It doesn't run Quarto, R or Python.
 - Reports that need a live back end (Shiny and similar).
-- SSO, SAML, SCIM. Email is the identity. OIDC may come later; nothing here should block it.
+- SAML and SCIM. Email is the identity; OpenID Connect providers (Entra, Google, any standard provider) sign people in to existing accounts but don't create them.
 - Multi-instance or HA. One container, one SQLite file. Section 12 says how to back it up.
 - Full-text search inside report content. It leaks content through snippets unless the index is permission-aware, and that's a project of its own.
 
@@ -97,6 +97,8 @@ Every secret can come from `NAME` or from a file at `NAME_FILE`, for Docker and 
 | `PUBLICSERVE_MASTER_KEY_PREVIOUS` | no | Old master key during rotation |
 | `PUBLICSERVE_CONTENT_URL` | no | Separate origin for report content, on a different site from the base URL |
 | `PUBLICSERVE_STORE` | no | `s3://bucket/prefix` or `az://container/prefix` for report files. Default is local disk under the data directory |
+| `PUBLICSERVE_OIDC` | no | Comma-separated provider ids, each configured with `PUBLICSERVE_OIDC_<ID>_ISSUER`, `_CLIENT_ID`, `_CLIENT_SECRET`, and optional `_LABEL`, `_TRUST_EMAIL`, `_SATISFIES_MFA` |
+| `PUBLICSERVE_REQUIRE_MFA_PLATFORM_ADMINS` | no | Platform admins must use two-step sign-in |
 | `PUBLICSERVE_DEV` | no | Allows `http://`, prints magic links to the log instead of mailing them |
 
 ## 5. Tenancy and roles
@@ -377,6 +379,6 @@ Rotation: set the new key in `PUBLICSERVE_MASTER_KEY` and the old one in `PUBLIC
 
 ## 15. Open decisions
 
-- **D1. OIDC.** Email covers the brief. Entra or Google sign-in is the obvious next ask from a corporate customer. The session layer doesn't assume email, so adding it later is additive.
-- **D2. Strict browser binding.** Phase 1 records mismatches. Make strict mode an org setting if a customer asks.
-- **D3. TOTP second factor.** Not in scope. Email account takeover equals PublicServe takeover, which is the honest cost of magic links and goes in the security docs.
+- **D1. OIDC.** Resolved: built. Providers are configured by the operator, link to existing accounts by verified email on first use, then by issuer and subject.
+- **D2. Strict browser binding.** Resolved: an org setting. Applies to anyone in an org that turns it on.
+- **D3. TOTP second factor.** Resolved: built, optional per person, required for org admins by org setting and for platform admins by `PUBLICSERVE_REQUIRE_MFA_PLATFORM_ADMINS`. A provider the operator trusts to enforce its own second factor can satisfy it.

@@ -49,6 +49,18 @@ pub async fn rotate(db: &Db, old_master: &[u8; 32], new_master: &[u8; 32]) -> an
         .bind(t)
         .execute(&mut *tx)
         .await?;
+    // Authenticator secrets are sealed under the master key too: reseal them.
+    let totp: Vec<(String, Vec<u8>)> =
+        sqlx::query_as("SELECT user_id, secret_ct FROM user_totp").fetch_all(&mut *tx).await?;
+    for (uid, ct) in &totp {
+        let secret = old.open_mfa(uid, ct).with_context(|| format!("authenticator secret for {uid} won't open"))?;
+        sqlx::query("UPDATE user_totp SET secret_ct = ?, key_version = ? WHERE user_id = ?")
+            .bind(new.seal_mfa(uid, &secret))
+            .bind(new.version)
+            .bind(uid)
+            .execute(&mut *tx)
+            .await?;
+    }
     for (id, w) in &rewrapped {
         sqlx::query("UPDATE orgs SET dek_wrapped = ?, key_version = ? WHERE id = ?")
             .bind(w)

@@ -1,6 +1,6 @@
 # Build plan: phases 3 to 7
 
-Status 2026-12-01. Phases 0 to 3 are released as `v0.1.0`. Phases 4 to 7 are built, ready to tag as `v0.2.0` to `v0.5.0`. That completes this plan; the items under Later remain. This plan covers everything else the PRD and the website promise. `PRD.md` still governs scope; this file says how and in what order.
+Status 2026-12-01. Phases 0 to 3 are released as `v0.1.0`. Phases 4 to 8 are built. Phase 8 is ready to tag as `v0.6.0`. This plan covers everything else the PRD and the website promise. `PRD.md` still governs scope; this file says how and in what order.
 
 ## Order, and why it changed
 
@@ -11,7 +11,7 @@ Status 2026-12-01. Phases 0 to 3 are released as `v0.1.0`. Phases 4 to 7 are bui
 | 5 | Separate content domain, object storage, range requests | M | 3 |
 | 6 | Pull sources | M | 3, 5 for object store code |
 | 7 | Governance and lifecycle | L | 3 |
-| Later | OIDC sign-in, TOTP, search | | |
+| 8 | OIDC sign-in, TOTP second factor, strict browser binding, search | M | 7 |
 
 Sizes are relative. S is a day or two of focused work, M a week, L two.
 
@@ -256,10 +256,10 @@ CREATE TABLE sync_runs (
 
 ## Later
 
-- **OIDC sign-in** (Entra, Google, any OIDC provider), alongside magic links. The session layer doesn't assume email, so this adds to it without reworking anything. Its priority depends on who adopts it.
-- **TOTP second factor,** possibly required per org for admins.
-- **Strict browser binding** for magic links, as an org setting.
-- **Title and tag search** across spaces a user can read. Searching inside report content stays out, because snippets leak.
+Phase 8 built these: OIDC sign-in (Entra, Google, any standard provider) with PKCE, state, nonce and ID token validation; TOTP with recovery codes, required per org for admins; strict browser binding as an org setting; and title and slug search. Still open:
+
+- **SCIM provisioning**, if a customer wants accounts to follow their directory automatically.
+- **Searching inside report content**, which needs a permission-aware index to avoid leaking through snippets.
 
 ## Decisions for you
 

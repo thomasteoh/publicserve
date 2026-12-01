@@ -7,7 +7,11 @@ Chain `platform` holds sign-in and platform admin events. Each organisation has 
 | Action | Chain | Target | Detail |
 |---|---|---|---|
 | `auth.link_requested` | platform | | Only for addresses that can sign in |
-| `auth.login` | platform | user | `same_browser`; denied events carry `reason` |
+| `auth.login` | platform | user | `method` (`email` or `oidc:<provider>`), `same_browser` or `provider`; denied events carry `reason` |
+| `auth.mfa` | platform | user | `via` (`authenticator` or `recovery_code`); `denied` on a wrong code |
+| `auth.identity_linked` | platform | user | `provider`. First sign-in through a provider |
+| `user.mfa_enabled`, `user.mfa_disabled`, `user.recovery_codes_renewed` | platform | user | |
+| `platform.mfa_reset` | platform | user | A platform admin removed someone's second factor |
 | `auth.logout` | platform | user | |
 | `auth.session_revoked` | platform | session | |
 | `platform.bootstrap` | platform | user | |

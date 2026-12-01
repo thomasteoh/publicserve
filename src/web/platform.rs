@@ -35,6 +35,7 @@ pub fn routes() -> Router<AppState> {
         .route("/admin/users", get(find_user))
         .route("/admin/users/{user_id}/status", post(set_user_status))
         .route("/admin/users/{user_id}/erase", post(erase_user))
+        .route("/admin/users/{user_id}/reset-mfa", post(reset_mfa))
         .route("/admin/jobs/{name}/run", post(run_job))
 }
 
@@ -192,6 +193,11 @@ async fn find_user(State(state): State<AppState>, user: CurrentUser, Query(q): Q
                                 span.muted { "Disabling signs them out everywhere and blocks sign-in. Memberships are kept." }
                                 button.danger type="submit" { "Disable" }
                             }
+                        }
+                        form.inline method="post" action={ "/admin/users/" (id) "/reset-mfa" } {
+                            (ui::csrf(&user))
+                            span.muted { "For a lost phone: removes their authenticator and recovery codes and signs them out. They set it up again at next sign-in if their role requires it." }
+                            button.secondary type="submit" { "Reset two-step sign-in" }
                         }
                         form.inline method="post" action={ "/admin/users/" (id) "/erase" } {
                             (ui::csrf(&user))
@@ -837,4 +843,43 @@ async fn erase_user(
     crate::governance::erase_user(&state, &user.actor(&client), &user_id).await?;
     Ok(ui::message_page("Erased", "The account's email, name, memberships, shares and sessions are gone.")
         .into_response())
+}
+
+async fn reset_mfa(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    client: Client,
+    Path(user_id): Path<String>,
+    Form(f): Form<CsrfOnly>,
+) -> AppResult<Response> {
+    user.require_platform_admin()?;
+    user.check_csrf(&f.csrf)?;
+    if user_id == user.id {
+        return Err(bad("Ask another platform admin to reset yours."));
+    }
+    let mut tx = state.db.w.begin().await?;
+    let n =
+        sqlx::query("DELETE FROM user_totp WHERE user_id = ?").bind(&user_id).execute(&mut *tx).await?.rows_affected();
+    sqlx::query("DELETE FROM recovery_codes WHERE user_id = ?").bind(&user_id).execute(&mut *tx).await?;
+    sqlx::query("UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL")
+        .bind(now())
+        .bind(&user_id)
+        .execute(&mut *tx)
+        .await?;
+    if n == 0 {
+        return Err(bad("They don't have two-step sign-in set up."));
+    }
+    audit::append(
+        &mut tx,
+        &state.keys,
+        &user.actor(&client),
+        Event::ok(PLATFORM, "platform.mfa_reset").target("user", &user_id),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(ui::message_page(
+        "Two-step sign-in reset",
+        "Their authenticator and recovery codes are removed and they've been signed out.",
+    )
+    .into_response())
 }
