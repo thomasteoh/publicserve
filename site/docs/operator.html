@@ -76,6 +76,8 @@
   <tr><td><code>PUBLICSERVE_CONTENT_URL</code></td><td>no</td><td>A second origin that serves only report content. See below</td></tr>
   <tr><td><code>PUBLICSERVE_STORE</code></td><td>no</td><td>Where report files live: <code>s3://bucket/prefix</code> or <code>az://container/prefix</code>. Default is <code>content/</code> on the data volume</td></tr>
   <tr><td><code>PUBLICSERVE_SOURCE_ENDPOINTS</code></td><td>no</td><td>Extra S3 or Azure endpoints that sources may connect to, such as a MinIO server or a sovereign cloud. Without it, sources can only reach the public AWS and Azure endpoints</td></tr>
+  <tr><td><code>PUBLICSERVE_OIDC</code></td><td>no</td><td>Sign-in providers to offer, such as <code>entra,google</code>. See below</td></tr>
+  <tr><td><code>PUBLICSERVE_REQUIRE_MFA_PLATFORM_ADMINS</code></td><td>no</td><td><code>true</code> makes platform admins use two-step sign-in</td></tr>
   <tr><td><code>PUBLICSERVE_DEV</code></td><td>no</td><td>Allows <code>http://</code> and writes sign-in links to the log instead of sending them. Never in production</td></tr>
 </table>
 
@@ -151,6 +153,30 @@ caddy reverse-proxy --from example-reports.net --to publicserve:8080</pre>
 </ol>
 <p>Downgrading to an older release after a migration isn't supported. Restore the backup instead.</p>
 
+<h2>Signing in with Microsoft or Google</h2>
+<p>People can sign in through any OpenID Connect provider as well as with email links. Providers sign people in to accounts that already exist; adding people still happens in PublicServe.</p>
+<p>Register PublicServe with the provider as a web application with this redirect address, replacing <code>&lt;id&gt;</code> with the name you give the provider below:</p>
+<pre>https://reports.example.com/auth/oidc/&lt;id&gt;/callback</pre>
+<p>Then configure it:</p>
+<pre>PUBLICSERVE_OIDC=entra,google
+
+PUBLICSERVE_OIDC_ENTRA_LABEL=Microsoft
+PUBLICSERVE_OIDC_ENTRA_ISSUER=https://login.microsoftonline.com/&lt;tenant-id&gt;/v2.0
+PUBLICSERVE_OIDC_ENTRA_CLIENT_ID=...
+PUBLICSERVE_OIDC_ENTRA_CLIENT_SECRET_FILE=/run/secrets/entra_secret
+PUBLICSERVE_OIDC_ENTRA_TRUST_EMAIL=true
+PUBLICSERVE_OIDC_ENTRA_SATISFIES_MFA=true
+
+PUBLICSERVE_OIDC_GOOGLE_LABEL=Google
+PUBLICSERVE_OIDC_GOOGLE_ISSUER=https://accounts.google.com
+PUBLICSERVE_OIDC_GOOGLE_CLIENT_ID=...
+PUBLICSERVE_OIDC_GOOGLE_CLIENT_SECRET_FILE=/run/secrets/google_secret</pre>
+<p>The first time someone signs in through a provider, PublicServe matches them to their account by email, but only if the provider says the email is verified. After that it recognises them by the provider's own id for them, so a later email change at the provider doesn't matter.</p>
+<ul>
+  <li><code>_TRUST_EMAIL</code> accepts the email without the provider's verified flag. Microsoft Entra doesn't send that flag, so set it for Entra, and only for a single tenant you control. PublicServe refuses <code>common</code> and <code>organizations</code> issuers.</li>
+  <li><code>_SATISFIES_MFA</code> treats a sign-in through that provider as having passed two-step sign-in. Set it only if the provider enforces its own second factor, for example through Entra Conditional Access.</li>
+</ul>
+
 <h2>Rotating the master key</h2>
 <p>Rotate the master key if it may have been exposed, or on whatever schedule your policy sets.</p>
 <ol>
@@ -159,7 +185,7 @@ caddy reverse-proxy --from example-reports.net --to publicserve:8080</pre>
   <li>Run <code>publicserve rotate-keys</code> with <code>PUBLICSERVE_MASTER_KEY</code> set to the new key and <code>PUBLICSERVE_MASTER_KEY_PREVIOUS</code> set to the current one.</li>
   <li>Start PublicServe with the new key. The previous key isn't needed any more.</li>
 </ol>
-<p>The command works in one transaction. It rewraps every organisation's key, and keeps the old key version's signing keys inside the database, wrapped under the new key. API tokens, share links and the whole audit history keep working and keep verifying. Report files aren't re-encrypted: their keys are random per organisation and are now wrapped only under the new master key. Rotation protects everything from then on, but if an old key and a copy of the database were both exposed, treat the content in that copy as exposed. Readers with a report open need to reload it. If <code>PUBLICSERVE_MASTER_KEY_PREVIOUS</code> isn't the current key, nothing changes and the command says so.</p>
+<p>The command works in one transaction. It rewraps every organisation's key, reseals everyone's authenticator-app secrets, and keeps the old key version's signing keys inside the database, wrapped under the new key. API tokens, share links and the whole audit history keep working and keep verifying. Report files aren't re-encrypted: their keys are random per organisation and are now wrapped only under the new master key. Rotation protects everything from then on, but if an old key and a copy of the database were both exposed, treat the content in that copy as exposed. Readers with a report open need to reload it. If <code>PUBLICSERVE_MASTER_KEY_PREVIOUS</code> isn't the current key, nothing changes and the command says so.</p>
 
 <h2>Health, logs and jobs</h2>
 <ul>

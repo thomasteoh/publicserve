@@ -3,6 +3,7 @@
 pub mod api;
 pub mod home;
 pub mod login;
+pub mod mfa;
 pub mod notify;
 pub mod org;
 pub mod platform;
@@ -41,6 +42,8 @@ pub fn router(state: AppState) -> Router {
         .route("/login", get(login::form).post(login::request))
         .route("/auth/verify", get(login::confirm).post(login::verify))
         .route("/logout", post(login::logout))
+        .route("/auth/oidc/{id}", get(login::oidc_start))
+        .route("/auth/oidc/{id}/callback", get(login::oidc_callback))
         .route("/", get(home::index))
         .route("/account", get(home::account))
         .route("/account/sessions/{id}/revoke", post(home::revoke_session))
@@ -56,6 +59,7 @@ pub fn router(state: AppState) -> Router {
         .merge(notify::routes())
         .merge(sources::routes())
         .merge(search::routes())
+        .merge(mfa::routes())
         .layer(DefaultBodyLimit::max(64 * 1024))
         .layer(middleware::from_fn_with_state(state.clone(), origin_check))
         .layer(middleware::from_fn_with_state(state.clone(), security_headers))

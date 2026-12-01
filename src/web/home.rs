@@ -84,6 +84,7 @@ pub async fn index(State(state): State<AppState>, user: CurrentUser) -> AppResul
 }
 
 pub async fn account(State(state): State<AppState>, user: CurrentUser) -> AppResult<Markup> {
+    let mfa_section = crate::web::mfa::account_section(&state, &user).await?;
     let display_name: Option<String> =
         sqlx::query_scalar("SELECT display_name FROM users WHERE id = ?").bind(&user.id).fetch_one(&state.db.r).await?;
     let sessions: Vec<(String, i64, i64, Option<String>, Option<String>)> = sqlx::query_as(
@@ -108,6 +109,7 @@ pub async fn account(State(state): State<AppState>, user: CurrentUser) -> AppRes
                     button.secondary type="submit" { "Save" }
                 }
             }
+            (mfa_section)
             h2 { "Your data" }
             div.card {
                 p { a href="/account/export.json" { "Download everything PublicServe holds about you" } " as JSON: your account, memberships, shares, sessions and the activity recorded against you." }

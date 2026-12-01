@@ -23,6 +23,7 @@ pub struct Keys {
     token: [u8; 32],
     cap: [u8; 32],
     audit: [u8; 32],
+    mfa: [u8; 32],
 }
 
 fn derive(master: &[u8; 32], label: &str) -> [u8; 32] {
@@ -40,6 +41,7 @@ impl Keys {
             token: derive(master, "publicserve/token/v1"),
             cap: derive(master, "publicserve/cap/v1"),
             audit: derive(master, "publicserve/audit/v1"),
+            mfa: derive(master, "publicserve/mfa/v1"),
         }
     }
 
@@ -155,6 +157,15 @@ fn mac_with(key: &[u8; 32], parts: &[&[u8]]) -> Vec<u8> {
 }
 
 impl Keys {
+    /// Seals an authenticator secret for a user.
+    pub fn seal_mfa(&self, user_id: &str, secret: &[u8]) -> Vec<u8> {
+        seal_blob(&self.mfa, &format!("mfa:{user_id}"), secret)
+    }
+
+    pub fn open_mfa(&self, user_id: &str, sealed: &[u8]) -> anyhow::Result<Vec<u8>> {
+        open_blob(&self.mfa, &format!("mfa:{user_id}"), sealed)
+    }
+
     pub fn retire(&self) -> RetiredKeys {
         RetiredKeys { audit: self.audit, token: self.token }
     }

@@ -13,6 +13,9 @@
 <h3>Erase a person</h3>
 <p>From <strong>Find a user</strong>, <strong>Erase</strong> removes someone's email, name, memberships, shares and sessions. Their past actions stay in organisations' audit logs until retention removes them, because those records exist to show what happened. People can also download their own data and delete their account from their account page.</p>
 
+<h3>Reset someone's two-step sign-in</h3>
+<p>If someone loses the phone with their authenticator app and has no recovery codes left, look them up under <strong>Find a user</strong> and choose <strong>Reset two-step sign-in</strong>. It removes their authenticator and recovery codes and signs them out. Confirm who's asking before you do it, since this is how an attacker would try to get past the second step.</p>
+
 <h3>Suspend an organisation</h3>
 <p>Suspending blocks its members from it and stops its tokens publishing. Nothing is deleted, and reactivating restores everything.</p>
 <h3>Disable a person</h3>
@@ -45,6 +48,14 @@
 
 <h3>Settings: hosts report content may load from</h3>
 <p>By default, reports can't load anything from other websites. That stops a report sending what it can see somewhere else, and stops a CDN learning who reads which report. If your reports load libraries from a CDN, list its origin here, one per line, such as <code>https://cdn.plot.ly</code>. Reports can also send requests to listed hosts, so keep the list short. Self-contained reports need nothing.</p>
+
+<h3>Sign-in settings</h3>
+<p>Under <strong>Settings → Sign-in</strong>:</p>
+<ul>
+  <li>Require org admins to use two-step sign-in with an authenticator app. Admins who haven't set it up are asked to the next time they use PublicServe, including you.</li>
+  <li>Make sign-in links work only in the browser that asked for them. That stops a forwarded or intercepted link being used elsewhere, at the cost of people having to ask again if they request a link on a laptop and open the email on their phone.</li>
+</ul>
+<p>Anyone can turn on two-step sign-in for themselves from their account page, whatever the setting.</p>
 
 <h3>Sharing</h3>
 <p>Sharing gives access to a single report without adding someone to its space. Managers and org admins share from the report's versions panel. Publishers can't share, because granting access is a different act from publishing.</p>

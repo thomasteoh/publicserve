@@ -2,6 +2,19 @@
 
 PublicServe follows semantic versioning. Database migrations run on start-up and only move forward, so upgrading is safe and downgrading isn't: restore a backup instead. Until 1.0, minor versions may change configuration; the notes say when.
 
+## 0.6.0
+
+Sign-in and search. All optional; nothing changes until an operator configures a provider or an org turns a setting on.
+
+### Sign-in
+- Sign in through OpenID Connect providers such as Microsoft Entra ID and Google, configured with `PUBLICSERVE_OIDC` and `PUBLICSERVE_OIDC_<ID>_*`. Providers sign people in to existing accounts. The first sign-in matches by verified email (or a directory the operator trusts); after that, by the provider's subject id. PKCE, browser-bound state, nonce, and ID token checks against the provider's keys.
+- Two-step sign-in with an authenticator app (TOTP), with ten single-use recovery codes. Optional for anyone; org admins can require it for themselves and other admins; `PUBLICSERVE_REQUIRE_MFA_PLATFORM_ADMINS` requires it for platform admins. Providers marked `_SATISFIES_MFA` count as the second step. Platform admins can reset it for someone who lost their phone.
+- Org setting to make sign-in links work only in the browser that requested them. Checked before the link is used up, so the right browser can still use it.
+- Key rotation now also reseals authenticator secrets.
+
+### Search
+- Find reports by title or address across every space and share you can read. Uses the same access rule as every other read.
+
 ## 0.5.0
 
 Records management. No configuration changes; the defaults keep two years of audit history and send a daily digest.

@@ -64,3 +64,6 @@ details .card > h2 { margin-top: 1.5rem; }
 .card > form + form { margin-top: 1.25rem; }
 form.search { margin-bottom: 1.5rem; }
 form.search input[type=search] { min-width: 22rem; }
+a.btn-provider { display: block; text-align: center; padding: .55rem .9rem; border: 1px solid var(--line); border-radius: 6px; text-decoration: none; color: var(--fg); background: #fff; font-weight: 600; }
+a.btn-provider:hover { border-color: var(--accent); }
+.qr svg { width: 220px; height: 220px; display: block; margin: .5rem 0; }

@@ -82,6 +82,8 @@ pub fn test_config(dir: &std::path::Path) -> Config {
         content_origin: None,
         store_url: None,
         source_endpoints: vec![],
+        require_mfa_platform_admins: false,
+        oidc: vec![],
         dev: true,
     }
 }

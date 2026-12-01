@@ -54,41 +54,70 @@ pub fn session_cookie_name(state: &AppState) -> String {
     state.cfg.cookie_name("ps_session")
 }
 
-pub async fn load_session(state: &AppState, token: &str) -> anyhow::Result<Option<CurrentUser>> {
+/// A signed-in session, and whether it still owes a second factor.
+pub async fn load_session(state: &AppState, token: &str) -> anyhow::Result<Option<(CurrentUser, bool)>> {
     let t = now();
-    let row: Option<(CurrentUser, i64)> = sqlx::query_as::<_, (String, String, bool, String, String, i64)>(
-        "SELECT u.id, u.email, u.is_platform_admin, s.id, s.csrf_token, s.last_seen_at \
+    let row: Option<(String, String, bool, String, String, i64, bool)> = sqlx::query_as(
+        "SELECT u.id, u.email, u.is_platform_admin, s.id, s.csrf_token, s.last_seen_at, \
+           s.mfa_at IS NULL AND ( \
+             EXISTS (SELECT 1 FROM user_totp tt WHERE tt.user_id = u.id AND tt.enabled_at IS NOT NULL) \
+             OR (u.is_platform_admin = 1 AND ?4) \
+             OR EXISTS (SELECT 1 FROM org_members m JOIN org_settings os ON os.org_id = m.org_id \
+                        WHERE m.user_id = u.id AND m.role = 'admin' AND os.require_mfa_admins = 1)) \
          FROM sessions s JOIN users u ON u.id = s.user_id \
-         WHERE s.token_hash = ? AND s.revoked_at IS NULL AND s.expires_at > ? AND s.last_seen_at > ? \
+         WHERE s.token_hash = ?1 AND s.revoked_at IS NULL AND s.expires_at > ?2 AND s.last_seen_at > ?3 \
            AND u.status = 'active'",
     )
     .bind(sha256(token.as_bytes()))
     .bind(t)
     .bind(t - SESSION_IDLE_SECS)
+    .bind(state.cfg.require_mfa_platform_admins)
     .fetch_optional(&state.db.r)
-    .await?
-    .map(|(id, email, is_platform_admin, session_id, csrf, last_seen)| {
-        (CurrentUser { id, email, is_platform_admin, session_id, csrf }, last_seen)
-    });
+    .await?;
 
-    let Some((user, last_seen)) = row else { return Ok(None) };
+    let Some((id, email, is_platform_admin, session_id, csrf, last_seen, pending)) = row else { return Ok(None) };
     if t - last_seen > 60 {
         sqlx::query("UPDATE sessions SET last_seen_at = ? WHERE id = ?")
             .bind(t)
-            .bind(&user.session_id)
+            .bind(&session_id)
             .execute(&state.db.w)
             .await?;
     }
-    Ok(Some(user))
+    Ok(Some((CurrentUser { id, email, is_platform_admin, session_id, csrf }, pending)))
+}
+
+#[allow(clippy::result_large_err)] // axum rejections are Responses by design
+async fn session_from_parts(parts: &Parts, state: &AppState) -> Result<Option<(CurrentUser, bool)>, Response> {
+    let jar = CookieJar::from_headers(&parts.headers);
+    let Some(token) = jar.get(&session_cookie_name(state)).map(|c| c.value().to_string()) else {
+        return Ok(None);
+    };
+    load_session(state, &token).await.map_err(|e| AppError::Internal(e).into_response())
 }
 
 impl FromRequestParts<AppState> for CurrentUser {
     type Rejection = Response;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
-        match MaybeUser::from_request_parts(parts, state).await? {
-            MaybeUser(Some(u)) => Ok(u),
-            MaybeUser(None) => Err(Redirect::to("/login").into_response()),
+        match session_from_parts(parts, state).await? {
+            Some((u, false)) => Ok(u),
+            Some((_, true)) => Err(Redirect::to("/auth/mfa").into_response()),
+            None => Err(Redirect::to("/login").into_response()),
+        }
+    }
+}
+
+/// A session that may still owe its second factor. Only the second-factor
+/// pages and sign-out accept it.
+pub struct PendingUser(pub CurrentUser, pub bool);
+
+impl FromRequestParts<AppState> for PendingUser {
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
+        match session_from_parts(parts, state).await? {
+            Some((u, pending)) => Ok(PendingUser(u, pending)),
+            None => Err(Redirect::to("/login").into_response()),
         }
     }
 }
@@ -99,26 +128,26 @@ impl FromRequestParts<AppState> for MaybeUser {
     type Rejection = Response;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
-        let jar = CookieJar::from_headers(&parts.headers);
-        let Some(token) = jar.get(&session_cookie_name(state)).map(|c| c.value().to_string()) else {
-            return Ok(MaybeUser(None));
-        };
-        load_session(state, &token).await.map(MaybeUser).map_err(|e| AppError::Internal(e).into_response())
+        Ok(MaybeUser(session_from_parts(parts, state).await?.filter(|(_, pending)| !pending).map(|(u, _)| u)))
     }
 }
 
 /// Creates a session and returns the cookie to set.
+/// Creates a session. `mfa_done` marks it as having satisfied a second factor,
+/// for providers trusted to have checked one.
 pub async fn create_session(
     conn: &mut SqliteConnection,
     state: &AppState,
     user_id: &str,
     client: &Client,
+    method: &str,
+    mfa_done: bool,
 ) -> sqlx::Result<Cookie<'static>> {
     let token = random_token();
     let t = now();
     sqlx::query(
-        "INSERT INTO sessions (id, token_hash, user_id, csrf_token, created_at, last_seen_at, expires_at, ip, user_agent) \
-         VALUES (?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO sessions (id, token_hash, user_id, csrf_token, created_at, last_seen_at, expires_at, ip, user_agent, method, mfa_at) \
+         VALUES (?,?,?,?,?,?,?,?,?,?,?)",
     )
     .bind(new_id())
     .bind(sha256(token.as_bytes()))
@@ -129,6 +158,8 @@ pub async fn create_session(
     .bind(t + SESSION_MAX_SECS)
     .bind(client.audit_ip.as_deref())
     .bind(client.user_agent.as_deref())
+    .bind(method)
+    .bind(mfa_done.then_some(t))
     .execute(conn)
     .await?;
     Ok(cookie(state, session_cookie_name(state), token, Some(SESSION_MAX_SECS)))

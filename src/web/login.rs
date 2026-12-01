@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use axum::Form;
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum_extra::extract::cookie::CookieJar;
 use maud::html;
@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::audit::{self, Actor, Event, PLATFORM};
-use crate::auth::{self, CurrentUser, LOGIN_TTL_SECS, MaybeUser};
+use crate::auth::{self, LOGIN_TTL_SECS, MaybeUser};
 use crate::crypto::{ct_eq, random_token, sha256};
 use crate::db::{new_id, now};
 use crate::error::{AppError, AppResult};
@@ -58,6 +58,10 @@ pub async fn form(State(state): State<AppState>, MaybeUser(user): MaybeUser, jar
                 } @else if !admin_exists {
                     div.notice { "First start. Sign in with the bootstrap admin address to become the platform admin." }
                 }
+                @for provider in &state.cfg.oidc {
+                    p { a.btn-provider href={ "/auth/oidc/" (provider.id) } { "Sign in with " (provider.label) } }
+                }
+                @if !state.cfg.oidc.is_empty() { p.muted { "Or sign in with a link sent to your email:" } }
                 form.stack method="post" action="/login" {
                     label for="email" { "Email address" }
                     input #email type="email" name="email" required autocomplete="email" autofocus;
@@ -217,7 +221,7 @@ pub async fn verify(
     .bind(sha256(f.t.as_bytes()))
     .fetch_optional(&mut *tx)
     .await?;
-    let Some((token_id, email, browser_hash, expires_at)) = row.filter(|r| r.3 > t) else {
+    let Some((token_id, email, browser_hash, _)) = row.filter(|r| r.3 > t) else {
         audit::append(
             &mut tx,
             &state.keys,
@@ -228,17 +232,73 @@ pub async fn verify(
         tx.commit().await?;
         return Ok(failed());
     };
-    let _ = expires_at;
+
+    // Strict binding: if any of the person's organisations requires it, the link
+    // only works in the browser that asked for it. Checked before the link is
+    // used up, so the right browser can still open it.
+    let same_browser = match (&browser_hash, jar.get(&login_cookie_name(&state))) {
+        (Some(h), Some(c)) => ct_eq(h, &sha256(c.value().as_bytes())),
+        _ => false,
+    };
+    if !same_browser {
+        let strict: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM users u JOIN org_members m ON m.user_id = u.id \
+             JOIN org_settings s ON s.org_id = m.org_id WHERE u.email = ? AND s.strict_link_browser = 1)",
+        )
+        .bind(&email)
+        .fetch_one(&mut *tx)
+        .await?;
+        if strict {
+            audit::append(
+                &mut tx,
+                &state.keys,
+                &anon(&client, Some(&email)),
+                Event::denied(PLATFORM, "auth.login").detail(json!({"reason": "different_browser"})),
+            )
+            .await?;
+            tx.commit().await?;
+            return Ok(ui::message_page(
+                "Open this link where you asked for it",
+                "Your organisation requires sign-in links to be opened in the same browser that requested them. \
+                 Open the link in that browser, or request a new link from this one.",
+            )
+            .into_response());
+        }
+    }
     sqlx::query("UPDATE login_tokens SET used_at = ? WHERE id = ?").bind(t).bind(&token_id).execute(&mut *tx).await?;
 
+    let Some(user) = resolve_user(&mut tx, &state, &client, &email).await? else {
+        audit::append(
+            &mut tx,
+            &state.keys,
+            &anon(&client, Some(&email)),
+            Event::denied(PLATFORM, "auth.login").detail(json!({"reason": "no_active_user"})),
+        )
+        .await?;
+        tx.commit().await?;
+        return Ok(failed());
+    };
+    let cookie =
+        finish_login(&mut tx, &state, &client, &user, "email", false, json!({"same_browser": same_browser})).await?;
+    tx.commit().await?;
+    let jar = jar.add(cookie).add(auth::removal(&state, login_cookie_name(&state)));
+    Ok((jar, Redirect::to("/")).into_response())
+}
+
+/// The account an authenticated email belongs to: existing and not disabled, or
+/// the bootstrap admin while no platform admin exists.
+async fn resolve_user(
+    tx: &mut sqlx::SqliteConnection,
+    state: &AppState,
+    client: &Client,
+    email: &str,
+) -> AppResult<Option<auth::UserRow>> {
     let admin_exists: bool =
         sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users WHERE is_platform_admin = 1 AND status = 'active')")
             .fetch_one(&mut *tx)
             .await?;
-    let bootstrap = !admin_exists && state.cfg.bootstrap_admin_email.as_deref() == Some(email.as_str());
-
-    let user = if bootstrap {
-        let (u, _) = auth::ensure_user(&mut tx, &email).await?;
+    if !admin_exists && state.cfg.bootstrap_admin_email.as_deref() == Some(email) {
+        let (u, _) = auth::ensure_user(&mut *tx, email).await?;
         sqlx::query("UPDATE users SET is_platform_admin = 1, status = 'active' WHERE id = ?")
             .bind(&u.id)
             .execute(&mut *tx)
@@ -246,57 +306,244 @@ pub async fn verify(
         let actor = Actor {
             kind: "user",
             id: Some(u.id.clone()),
-            label: Some(email.clone()),
+            label: Some(email.to_string()),
             ip: client.audit_ip.clone(),
             user_agent: client.user_agent.clone(),
         };
-        audit::append(&mut tx, &state.keys, &actor, Event::ok(PLATFORM, "platform.bootstrap").target("user", &u.id))
+        audit::append(&mut *tx, &state.keys, &actor, Event::ok(PLATFORM, "platform.bootstrap").target("user", &u.id))
             .await?;
-        u
-    } else {
-        match auth::user_by_email(&mut tx, &email).await? {
-            Some(u) if u.status != "disabled" => u,
-            _ => {
-                audit::append(
-                    &mut tx,
-                    &state.keys,
-                    &anon(&client, Some(&email)),
-                    Event::denied(PLATFORM, "auth.login").detail(json!({"reason": "no_active_user"})),
-                )
-                .await?;
-                tx.commit().await?;
-                return Ok(failed());
-            }
-        }
-    };
+        return Ok(Some(u));
+    }
+    Ok(auth::user_by_email(&mut *tx, email).await?.filter(|u| u.status != "disabled"))
+}
 
+/// Activates the account, creates the session and records the sign-in. If the
+/// account needs a second factor, the session asks for it on the next page.
+async fn finish_login(
+    tx: &mut sqlx::SqliteConnection,
+    state: &AppState,
+    client: &Client,
+    user: &auth::UserRow,
+    method: &str,
+    mfa_done: bool,
+    detail: serde_json::Value,
+) -> AppResult<axum_extra::extract::cookie::Cookie<'static>> {
     sqlx::query("UPDATE users SET status = 'active', last_login_at = ? WHERE id = ?")
-        .bind(t)
+        .bind(now())
         .bind(&user.id)
         .execute(&mut *tx)
         .await?;
-    let same_browser = match (&browser_hash, jar.get(&login_cookie_name(&state))) {
-        (Some(h), Some(c)) => ct_eq(h, &sha256(c.value().as_bytes())),
-        _ => false,
-    };
-    let cookie = auth::create_session(&mut tx, &state, &user.id, &client).await?;
+    let cookie = auth::create_session(&mut *tx, state, &user.id, client, method, mfa_done).await?;
     let actor = Actor {
         kind: "user",
         id: Some(user.id.clone()),
-        label: Some(email.clone()),
+        label: Some(user.email.clone()),
         ip: client.audit_ip.clone(),
         user_agent: client.user_agent.clone(),
     };
+    let mut detail = detail;
+    detail["method"] = json!(method);
     audit::append(
-        &mut tx,
+        &mut *tx,
         &state.keys,
         &actor,
-        Event::ok(PLATFORM, "auth.login").target("user", &user.id).detail(json!({"same_browser": same_browser})),
+        Event::ok(PLATFORM, "auth.login").target("user", &user.id).detail(detail),
     )
     .await?;
-    tx.commit().await?;
+    Ok(cookie)
+}
 
-    let jar = jar.add(cookie).add(auth::removal(&state, login_cookie_name(&state)));
+// --- OpenID Connect ------------------------------------------------------------------
+
+const OIDC_TTL_SECS: i64 = 600;
+
+fn oidc_cookie_name(state: &AppState) -> String {
+    state.cfg.cookie_name("ps_oidc")
+}
+
+fn provider<'a>(state: &'a AppState, id: &str) -> AppResult<&'a crate::oidc::Provider> {
+    state.cfg.oidc.iter().find(|p| p.id == id).ok_or(AppError::NotFound)
+}
+
+fn redirect_uri(state: &AppState, id: &str) -> String {
+    state.cfg.url(&format!("/auth/oidc/{id}/callback"))
+}
+
+pub async fn oidc_start(
+    State(state): State<AppState>,
+    client: Client,
+    jar: CookieJar,
+    Path(id): Path<String>,
+) -> AppResult<Response> {
+    let p = provider(&state, &id)?;
+    let ip_key = format!("oidc-ip:{}", client.ip.map(|i| i.to_string()).unwrap_or_default());
+    if !state.limiter.allow(&ip_key, 30, WINDOW) {
+        return Err(AppError::TooManyRequests);
+    }
+    let d = crate::oidc::discover(p).await.map_err(|e| {
+        tracing::warn!(error = %e, provider = %id, "provider discovery failed");
+        AppError::BadRequest(format!(
+            "{} isn't answering right now. Try again, or sign in with an email link.",
+            p.label
+        ))
+    })?;
+    let (state_token, nonce, verifier, binding) = (random_token(), random_token(), random_token(), random_token());
+    let t = now();
+    sqlx::query("DELETE FROM oidc_logins WHERE created_at < ?").bind(t - OIDC_TTL_SECS).execute(&state.db.w).await?;
+    sqlx::query("INSERT INTO oidc_logins (state_hash, provider, nonce, verifier, browser_hash, created_at) VALUES (?,?,?,?,?,?)")
+        .bind(sha256(state_token.as_bytes()))
+        .bind(&id)
+        .bind(&nonce)
+        .bind(&verifier)
+        .bind(sha256(binding.as_bytes()))
+        .bind(t)
+        .execute(&state.db.w)
+        .await?;
+    let url = crate::oidc::authorize_url(p, &d, &redirect_uri(&state, &id), &state_token, &nonce, &verifier);
+    let jar = jar.add(auth::cookie(&state, oidc_cookie_name(&state), binding, Some(OIDC_TTL_SECS)));
+    Ok((jar, Redirect::to(&url)).into_response())
+}
+
+#[derive(Deserialize)]
+pub struct CallbackQuery {
+    code: Option<String>,
+    state: Option<String>,
+    error: Option<String>,
+}
+
+pub async fn oidc_callback(
+    State(state): State<AppState>,
+    client: Client,
+    jar: CookieJar,
+    Path(id): Path<String>,
+    Query(q): Query<CallbackQuery>,
+) -> AppResult<Response> {
+    let p = provider(&state, &id)?.clone();
+    let fail = |msg: &str| ui::message_page("Sign-in didn't work", msg).into_response();
+    if q.error.is_some() {
+        return Ok(fail(&format!(
+            "{} didn't complete the sign-in. Try again, or sign in with an email link.",
+            p.label
+        )));
+    }
+    let (Some(code), Some(st)) = (q.code, q.state) else { return Ok(fail("The sign-in response was incomplete.")) };
+
+    let row: Option<(String, String, Vec<u8>, i64)> = sqlx::query_as(
+        "DELETE FROM oidc_logins WHERE state_hash = ? AND provider = ? RETURNING nonce, verifier, browser_hash, created_at",
+    )
+    .bind(sha256(st.as_bytes()))
+    .bind(&id)
+    .fetch_optional(&state.db.w)
+    .await?;
+    let Some((nonce, verifier, browser_hash, created)) = row.filter(|r| r.3 > now() - OIDC_TTL_SECS) else {
+        return Ok(fail("That sign-in attempt expired or was already used. Start again from the sign-in page."));
+    };
+    let same_browser =
+        jar.get(&oidc_cookie_name(&state)).is_some_and(|c| ct_eq(&browser_hash, &sha256(c.value().as_bytes())));
+    if !same_browser {
+        return Ok(fail("Finish signing in in the same browser you started in."));
+    }
+    let _ = created;
+
+    let claims = match crate::oidc::complete(&p, &code, &verifier, &redirect_uri(&state, &id), &nonce).await {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(error = %e, provider = %id, "oidc sign-in failed");
+            let mut tx = state.db.w.begin().await?;
+            audit::append(
+                &mut tx,
+                &state.keys,
+                &anon(&client, None),
+                Event::denied(PLATFORM, "auth.login").detail(json!({"reason": "oidc_failed", "provider": id})),
+            )
+            .await?;
+            tx.commit().await?;
+            return Ok(fail(&format!(
+                "{} couldn't confirm who you are. Try again, or sign in with an email link.",
+                p.label
+            )));
+        }
+    };
+
+    let mut tx = state.db.w.begin().await?;
+    let linked: Option<String> =
+        sqlx::query_scalar("SELECT user_id FROM user_identities WHERE issuer = ? AND subject = ?")
+            .bind(&claims.issuer)
+            .bind(&claims.subject)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let user = match linked {
+        Some(uid) => {
+            sqlx::query_as::<_, auth::UserRow>("SELECT id, email, status, is_platform_admin FROM users WHERE id = ?")
+                .bind(&uid)
+                .fetch_optional(&mut *tx)
+                .await?
+                .filter(|u| u.status != "disabled")
+        }
+        None => {
+            // First time with this provider account: match by email, but only an
+            // email the provider vouches for (or one from a directory the operator
+            // trusts). Then remember the provider's own id for this account.
+            let email = claims.email.clone().filter(|_| claims.email_verified || p.trust_email);
+            let Some(email) = email.and_then(|e| auth::normalise_email(&e)) else {
+                tx.rollback().await?;
+                return Ok(fail(&format!(
+                    "{} didn't confirm an email address for your account, so it can't be matched to PublicServe.",
+                    p.label
+                )));
+            };
+            let found = resolve_user(&mut tx, &state, &client, &email).await?;
+            if let Some(u) = &found {
+                sqlx::query(
+                    "INSERT INTO user_identities (issuer, subject, user_id, provider, created_at) VALUES (?,?,?,?,?)",
+                )
+                .bind(&claims.issuer)
+                .bind(&claims.subject)
+                .bind(&u.id)
+                .bind(&id)
+                .bind(now())
+                .execute(&mut *tx)
+                .await?;
+                let actor = Actor {
+                    kind: "user",
+                    id: Some(u.id.clone()),
+                    label: Some(u.email.clone()),
+                    ip: client.audit_ip.clone(),
+                    user_agent: client.user_agent.clone(),
+                };
+                audit::append(
+                    &mut tx,
+                    &state.keys,
+                    &actor,
+                    Event::ok(PLATFORM, "auth.identity_linked").target("user", &u.id).detail(json!({"provider": id})),
+                )
+                .await?;
+            }
+            found
+        }
+    };
+    let Some(user) = user else {
+        audit::append(
+            &mut tx,
+            &state.keys,
+            &anon(&client, claims.email.as_deref()),
+            Event::denied(PLATFORM, "auth.login").detail(json!({"reason": "no_active_user", "provider": id})),
+        )
+        .await?;
+        tx.commit().await?;
+        return Ok(fail("There's no PublicServe account for you yet. Ask an administrator to add you."));
+    };
+    sqlx::query("UPDATE user_identities SET last_used_at = ? WHERE issuer = ? AND subject = ?")
+        .bind(now())
+        .bind(&claims.issuer)
+        .bind(&claims.subject)
+        .execute(&mut *tx)
+        .await?;
+    let cookie =
+        finish_login(&mut tx, &state, &client, &user, &format!("oidc:{id}"), p.satisfies_mfa, json!({"provider": id}))
+            .await?;
+    tx.commit().await?;
+    let jar = jar.add(cookie).add(auth::removal(&state, oidc_cookie_name(&state)));
     Ok((jar, Redirect::to("/")).into_response())
 }
 
@@ -308,7 +555,7 @@ pub struct CsrfForm {
 
 pub async fn logout(
     State(state): State<AppState>,
-    user: CurrentUser,
+    auth::PendingUser(user, _): auth::PendingUser,
     client: Client,
     jar: CookieJar,
     Form(f): Form<CsrfForm>,
