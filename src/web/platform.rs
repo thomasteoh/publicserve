@@ -32,6 +32,9 @@ pub fn routes() -> Router<AppState> {
         .route("/admin/platform-admins", post(add_platform_admin))
         .route("/admin/platform-admins/{user_id}/remove", post(remove_platform_admin))
         .route("/admin/audit", get(audit_page))
+        .route("/admin/users", get(find_user))
+        .route("/admin/users/{user_id}/status", post(set_user_status))
+        .route("/admin/jobs/{name}/run", post(run_job))
 }
 
 async fn index(State(state): State<AppState>, user: CurrentUser) -> AppResult<Markup> {
@@ -48,11 +51,20 @@ async fn index(State(state): State<AppState>, user: CurrentUser) -> AppResult<Ma
         sqlx::query_as("SELECT id, email, status FROM users WHERE is_platform_admin = 1 ORDER BY email")
             .fetch_all(&state.db.r)
             .await?;
+    let jobs = crate::jobs::status(&state.db.r).await?;
+    let audit_broken = crate::jobs::audit_broken(&state.db.r).await?;
 
     Ok(ui::page(
         "Platform admin",
         Some(&user),
         html! {
+            @if audit_broken {
+                div.notice.warn {
+                    strong { "Audit verification failed. " }
+                    "An audit chain no longer verifies, which means the database was changed outside PublicServe. "
+                    "See the job error below and run " code { "publicserve audit-verify" } " on the host."
+                }
+            }
             h1 { "Platform admin" }
             p.muted { "You manage organisations and their admins here. You can't see their spaces or reports unless an org admin adds you." }
             h2 { "Organisations" }
@@ -105,9 +117,172 @@ async fn index(State(state): State<AppState>, user: CurrentUser) -> AppResult<Ma
                     button type="submit" { "Add" }
                 }
             }
+            h2 { "Find a user" }
+            div.card {
+                p.muted { "Look up one person by exact email to disable or re-enable their account everywhere. There's deliberately no list of every user." }
+                form.inline method="get" action="/admin/users" {
+                    label { "Email" input type="email" name="email" required; }
+                    button.secondary type="submit" { "Look up" }
+                }
+            }
+            h2 { "Background jobs" }
+            table {
+                tr { th { "Job" } th { "Last run" } th { "Result" } th { "Next run" } th { "" } }
+                @for j in &jobs {
+                    tr {
+                        td { code { (j.name) } }
+                        td { (j.last_run_at.map(ui::fmt_time).unwrap_or_else(|| "never".into())) }
+                        td {
+                            @match j.last_ok {
+                                Some(true) => span.badge.ok { "ok" },
+                                Some(false) => { span.badge.warn { "failed" } " " span.muted { (j.last_error.as_deref().unwrap_or("")) } },
+                                None => span.badge { "not run" },
+                            }
+                        }
+                        td { (ui::fmt_time(j.next_run_at)) }
+                        td.actions {
+                            form method="post" action={ "/admin/jobs/" (j.name) "/run" } {
+                                (ui::csrf(&user))
+                                button.secondary type="submit" { "Run now" }
+                            }
+                        }
+                    }
+                }
+            }
             p { a href="/admin/audit" { "Platform audit log" } }
         },
     ))
+}
+
+#[derive(Deserialize)]
+struct EmailQuery {
+    email: String,
+}
+
+async fn find_user(State(state): State<AppState>, user: CurrentUser, Query(q): Query<EmailQuery>) -> AppResult<Markup> {
+    user.require_platform_admin()?;
+    let email = auth::normalise_email(&q.email).ok_or_else(|| bad("That email doesn't look right."))?;
+    let found: Option<(String, String, String, bool, Option<i64>, i64)> = sqlx::query_as(
+        "SELECT id, email, status, is_platform_admin, last_login_at, \
+           (SELECT COUNT(*) FROM org_members m WHERE m.user_id = users.id) FROM users WHERE email = ?",
+    )
+    .bind(&email)
+    .fetch_optional(&state.db.r)
+    .await?;
+    Ok(ui::page(
+        "Find a user",
+        Some(&user),
+        html! {
+            div.crumbs { a href="/admin" { "Platform admin" } " / users" }
+            h1 { "Find a user" }
+            @match &found {
+                None => div.card { p { "No account for " strong { (email) } "." } },
+                Some((id, email, status, is_admin, last, orgs)) => div.card {
+                    p { strong { (email) } " " span.badge { (status) } @if *is_admin { " " span.badge { "platform admin" } } }
+                    p.muted { "Member of " (orgs) " organisations. Last sign-in " (last.map(ui::fmt_time).unwrap_or_else(|| "never".into())) "." }
+                    @if *id != user.id {
+                        form.inline method="post" action={ "/admin/users/" (id) "/status" } {
+                            (ui::csrf(&user))
+                            @if status == "disabled" {
+                                input type="hidden" name="status" value="active";
+                                button type="submit" { "Re-enable" }
+                            } @else {
+                                input type="hidden" name="status" value="disabled";
+                                span.muted { "Disabling signs them out everywhere and blocks sign-in. Memberships are kept." }
+                                button.danger type="submit" { "Disable" }
+                            }
+                        }
+                    }
+                },
+            }
+        },
+    ))
+}
+
+#[derive(Deserialize)]
+struct UserStatusForm {
+    #[serde(rename = "_csrf")]
+    csrf: String,
+    status: String,
+}
+
+async fn set_user_status(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    client: Client,
+    Path(user_id): Path<String>,
+    Form(f): Form<UserStatusForm>,
+) -> AppResult<Response> {
+    user.require_platform_admin()?;
+    user.check_csrf(&f.csrf)?;
+    if user_id == user.id {
+        return Err(bad("You can't change your own status."));
+    }
+    let mut tx = state.db.w.begin().await?;
+    let row: Option<(String, String, Option<i64>)> =
+        sqlx::query_as("SELECT email, status, last_login_at FROM users WHERE id = ?")
+            .bind(&user_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let (email, current, last_login) = row.ok_or(AppError::NotFound)?;
+    let (new_status, action) = match f.status.as_str() {
+        "disabled" => ("disabled", "platform.user_disabled"),
+        // A re-enabled account goes back to invited if they never signed in.
+        "active" => (if last_login.is_some() { "active" } else { "invited" }, "platform.user_enabled"),
+        _ => return Err(bad("Unknown status.")),
+    };
+    if current == new_status {
+        return Ok(Redirect::to(&format!("/admin/users?email={email}")).into_response());
+    }
+    sqlx::query("UPDATE users SET status = ? WHERE id = ?").bind(new_status).bind(&user_id).execute(&mut *tx).await?;
+    if new_status == "disabled" {
+        sqlx::query("UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL")
+            .bind(now())
+            .bind(&user_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    audit::append(
+        &mut tx,
+        &state.keys,
+        &user.actor(&client),
+        Event::ok(PLATFORM, action).target("user", &user_id).detail(json!({"email": email})),
+    )
+    .await?;
+    tx.commit().await?;
+    let q: String = url::form_urlencoded::byte_serialize(email.as_bytes()).collect();
+    Ok(Redirect::to(&format!("/admin/users?email={q}")).into_response())
+}
+
+#[derive(Deserialize)]
+struct CsrfOnly {
+    #[serde(rename = "_csrf")]
+    csrf: String,
+}
+
+async fn run_job(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    client: Client,
+    Path(name): Path<String>,
+    Form(f): Form<CsrfOnly>,
+) -> AppResult<Response> {
+    user.require_platform_admin()?;
+    user.check_csrf(&f.csrf)?;
+    if !crate::jobs::JOBS.iter().any(|j| j.name == name) {
+        return Err(AppError::NotFound);
+    }
+    let mut tx = state.db.w.begin().await?;
+    audit::append(
+        &mut tx,
+        &state.keys,
+        &user.actor(&client),
+        Event::ok(PLATFORM, "platform.job_run").detail(json!({"job": name})),
+    )
+    .await?;
+    tx.commit().await?;
+    crate::jobs::run(&state, &name).await?;
+    Ok(Redirect::to("/admin").into_response())
 }
 
 #[derive(Deserialize)]

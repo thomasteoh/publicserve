@@ -8,6 +8,7 @@ pub mod content;
 pub mod crypto;
 pub mod db;
 pub mod error;
+pub mod jobs;
 pub mod mail;
 pub mod net;
 pub mod perm;

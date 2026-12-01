@@ -115,6 +115,47 @@ impl Store {
         }))
     }
 
+    /// Streams plaintext bytes `start..=end`, decrypting only the chunks they fall in.
+    pub async fn open_range(
+        &self,
+        dek: &[u8; 32],
+        key: &str,
+        start: u64,
+        end: u64,
+    ) -> anyhow::Result<impl Stream<Item = io::Result<Bytes>> + Send + 'static> {
+        use tokio::io::AsyncSeekExt;
+        let path = self.path(key)?;
+        let mut f = File::open(&path).await.with_context(|| format!("opening {key}"))?;
+        let len = f.metadata().await?.len() as usize;
+        if len < HEADER + 16 || end < start {
+            bail!("bad range for {key}");
+        }
+        let mut header = [0u8; HEADER];
+        f.read_exact(&mut header).await?;
+        let fc = FileCipher::for_reading(dek, key, &header)?;
+        let body = len - HEADER;
+        let chunks = body.div_ceil(SEALED_CHUNK);
+        let (first, last) = ((start as usize) / CHUNK, (end as usize) / CHUNK);
+        if last >= chunks {
+            bail!("range past the end of {key}");
+        }
+        f.seek(io::SeekFrom::Start((HEADER + first * SEALED_CHUNK) as u64)).await?;
+
+        Ok(futures_util::stream::try_unfold((f, fc, first), move |(mut f, fc, i)| async move {
+            if i > last {
+                return Ok(None);
+            }
+            let is_final = i + 1 == chunks;
+            let want = if is_final { body - i * SEALED_CHUNK } else { SEALED_CHUNK };
+            let mut buf = vec![0u8; want];
+            f.read_exact(&mut buf).await?;
+            let plain = fc.open(i as u32, is_final, &buf).map_err(io::Error::other)?;
+            let lo = if i == first { start as usize % CHUNK } else { 0 };
+            let hi = if i == last { end as usize % CHUNK + 1 } else { plain.len() };
+            Ok(Some((Bytes::copy_from_slice(&plain[lo..hi.min(plain.len())]), (f, fc, i + 1))))
+        }))
+    }
+
     pub async fn delete_version(&self, version_id: &str) {
         if let Ok(dir) = self.path(&format!("v/{version_id}")) {
             let _ = fs::remove_dir_all(dir).await;
@@ -188,6 +229,25 @@ mod tests {
             assert_eq!(crate::crypto::decrypt_all(&dek, &key, &on_disk).unwrap(), data);
             let got: Vec<Bytes> = store.open(&dek, &key).await.unwrap().try_collect().await.unwrap();
             assert_eq!(got.concat(), data, "len {len}");
+        }
+    }
+
+    #[tokio::test]
+    async fn ranges_match_the_plaintext() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("content"), dir.path().join("tmp"));
+        fs::create_dir_all(&store.tmp).await.unwrap();
+        let dek = [6u8; 32];
+        let data: Vec<u8> = (0..(CHUNK * 3 + 100)).map(|i| (i % 249) as u8).collect();
+        let src = store.tmp.join("src");
+        fs::write(&src, &data).await.unwrap();
+        store.put_file(&dek, "v/R/0", &src).await.unwrap();
+        let n = data.len() as u64;
+        for (a, b) in
+            [(0, 0), (0, 99), (10, CHUNK as u64 + 5), (CHUNK as u64, CHUNK as u64 * 2 - 1), (n - 50, n - 1), (5, n - 1)]
+        {
+            let got: Vec<Bytes> = store.open_range(&dek, "v/R/0", a, b).await.unwrap().try_collect().await.unwrap();
+            assert_eq!(got.concat(), &data[a as usize..=b as usize], "{a}-{b}");
         }
     }
 

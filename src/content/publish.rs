@@ -100,9 +100,13 @@ async fn commit(
     let mut tx = state.db.w.begin().await?;
 
     let existing: Option<(String, Option<String>, Option<i64>)> =
-        sqlx::query_as("SELECT id, current_version_id, archived_at FROM reports WHERE space_id = ? AND slug = ?")
-            .bind(target.space_id)
-            .bind(target.slug)
+        // An old slug kept as an alias publishes to the renamed report, so CI keeps working.
+        sqlx::query_as(
+            "SELECT id, current_version_id, archived_at FROM reports WHERE space_id = ?1 \
+             AND (slug = ?2 OR id = (SELECT report_id FROM report_aliases WHERE space_id = ?1 AND slug = ?2))",
+        )
+        .bind(target.space_id)
+        .bind(target.slug)
             .fetch_optional(&mut *tx)
             .await?;
     let (report_id, has_current, created) = match existing {

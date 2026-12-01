@@ -105,7 +105,7 @@ pub async fn readable_version(
          JOIN orgs o ON o.id = v.org_id AND o.status = 'active' \
          JOIN users u ON u.id = ? AND u.status = 'active' \
          JOIN org_members m ON m.org_id = v.org_id AND m.user_id = u.id \
-         WHERE v.id = ? AND v.status = 'committed' \
+         WHERE v.id = ? AND v.status = 'committed' AND v.withdrawn_at IS NULL \
            AND (m.role = 'admin' OR EXISTS (SELECT 1 FROM space_members sm WHERE sm.space_id = r.space_id AND sm.user_id = u.id))",
     )
     .bind(user_id)

@@ -16,16 +16,26 @@ Chain `platform` holds sign-in and platform admin events. Each organisation has 
 | `platform.org_suspended`, `platform.org_reactivated` | platform | org | |
 | `platform.org_admin_added`, `platform.org_admin_removed` | platform | user | `org` |
 | `platform.admin_added`, `platform.admin_removed` | platform | user | |
+| `platform.user_disabled`, `platform.user_enabled` | platform | user | `email` |
+| `platform.job_run` | platform | | `job`. Manual runs only |
+| `user.display_name_changed` | platform | user | `to` |
 | `org.created`, `org.renamed`, `org.suspended`, `org.reactivated` | org | org | |
+| `org.settings_changed` | org | org | `setting`, `from`, `to` |
 | `member.added` | org | user | `email`, `role`, `new_user` |
 | `member.role_changed` | org | user | `from`, `to` |
 | `member.removed` | org | user | |
 | `space.created` | org | space | `slug`, `name` |
+| `space.renamed` | org | space | `from`, `to` |
+| `space.deleted` | org | space | `slug`, `name` |
 | `space.member_set`, `space.member_removed` | org | user | `space`, `role` |
 | `report.created` | org | report | `slug`, `title`, `space` |
 | `report.archived`, `report.unarchived` | org | report | |
+| `report.renamed` | org | report | `from`, `to` (title) |
+| `report.slug_changed` | org | report | `from`, `to`. The old slug becomes an alias |
+| `report.moved` | org | report | `from`, `to` (space ids), `gained`, `lost` |
 | `version.published` | org | version | `report`, `entrypoint`, `files`, `bytes`, `current` |
 | `version.promoted` | org | version | `report` |
+| `version.withdrawn` | org | version | `report`. Files deleted, row kept |
 | `token.created` | org | token | `name`, `space`, `days`, `prefix` |
 | `token.revoked` | org | token | |
 | `content.view` | org | version | `report`, `path`. HTML documents only |

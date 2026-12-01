@@ -59,8 +59,8 @@ impl From<AppError> for ApiError {
             AppError::BadRequest(m) => ApiError(StatusCode::BAD_REQUEST, m),
             AppError::TooManyRequests => ApiError(StatusCode::TOO_MANY_REQUESTS, "too many requests".into()),
             AppError::Internal(e) => {
-                let id = new_id();
-                tracing::error!(error = ?e, error_id = %id, "api internal error");
+                let id = crate::web::current_request_id();
+                tracing::error!(error = ?e, request_id = %id, "api internal error");
                 ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("internal error, reference {id}"))
             }
         }
@@ -160,7 +160,16 @@ async fn api_publish(
         .execute(&state.db.w)
         .await
         .map_err(|e| ApiError::from(AppError::from(e)))?;
-    Ok((StatusCode::CREATED, Json(p)).into_response())
+    let (org_slug, space_slug, report_slug): (String, String, String) = sqlx::query_as(
+        "SELECT o.slug, s.slug, r.slug FROM reports r JOIN spaces s ON s.id = r.space_id JOIN orgs o ON o.id = r.org_id WHERE r.id = ?",
+    )
+    .bind(&p.report_id)
+    .fetch_one(&state.db.r)
+    .await
+    .map_err(|e| ApiError::from(AppError::from(e)))?;
+    let mut body = serde_json::to_value(&p).map_err(|e| ApiError::from(AppError::from(e)))?;
+    body["url"] = json!(state.cfg.url(&format!("/o/{org_slug}/s/{space_slug}/r/{report_slug}?v={}", p.version_id)));
+    Ok((StatusCode::CREATED, Json(body)).into_response())
 }
 
 // --- Token management --------------------------------------------------------

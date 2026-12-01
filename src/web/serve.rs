@@ -3,7 +3,7 @@
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Path, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use serde_json::json;
@@ -49,9 +49,9 @@ pub fn content_type(path: &str) -> Option<&'static str> {
     })
 }
 
-pub fn content_csp(state: &AppState) -> String {
+pub fn content_csp(state: &AppState, org_hosts: &[String]) -> String {
     let base = &state.cfg.base_origin;
-    let extra = state.cfg.content_allowed_hosts.join(" ");
+    let extra = state.cfg.content_allowed_hosts.iter().chain(org_hosts).cloned().collect::<Vec<_>>().join(" ");
     format!(
         "sandbox {SANDBOX}; default-src 'self' {base} data: blob: 'unsafe-inline' 'unsafe-eval' {extra}; \
          connect-src 'self' {base} {extra}; form-action 'none'; base-uri 'self'; frame-ancestors {base}"
@@ -61,22 +61,52 @@ pub fn content_csp(state: &AppState) -> String {
 async fn serve_root(
     state: State<AppState>,
     client: Client,
+    headers: HeaderMap,
     Path((cap, version)): Path<(String, String)>,
 ) -> AppResult<Response> {
-    serve_path(state, client, cap, version, String::new()).await
+    serve_path(state, client, headers, cap, version, String::new()).await
 }
 
 async fn serve(
     state: State<AppState>,
     client: Client,
+    headers: HeaderMap,
     Path((cap, version, path)): Path<(String, String, String)>,
 ) -> AppResult<Response> {
-    serve_path(state, client, cap, version, path).await
+    serve_path(state, client, headers, cap, version, path).await
+}
+
+/// Parses a single `bytes=` range against a file of `size` bytes.
+/// `None` means serve the whole file; `Some(Err(()))` means unsatisfiable.
+pub fn parse_range(header: Option<&str>, size: u64) -> Option<Result<(u64, u64), ()>> {
+    let spec = header?.trim().strip_prefix("bytes=")?;
+    if spec.contains(',') {
+        return None; // Multiple ranges: serve it all rather than multipart.
+    }
+    let (a, b) = spec.split_once('-')?;
+    let (a, b) = (a.trim(), b.trim());
+    let range = if a.is_empty() {
+        let n: u64 = b.parse().ok()?;
+        if n == 0 || size == 0 {
+            return Some(Err(()));
+        }
+        (size.saturating_sub(n), size - 1)
+    } else {
+        let start: u64 = a.parse().ok()?;
+        let end: u64 =
+            if b.is_empty() { size.saturating_sub(1) } else { b.parse::<u64>().ok()?.min(size.saturating_sub(1)) };
+        if start >= size || end < start {
+            return Some(Err(()));
+        }
+        (start, end)
+    };
+    Some(Ok(range))
 }
 
 async fn serve_path(
     State(state): State<AppState>,
     client: Client,
+    headers: HeaderMap,
     cap: String,
     version: String,
     path: String,
@@ -97,10 +127,26 @@ async fn serve_path(
     let wrapped: Vec<u8> =
         sqlx::query_scalar("SELECT dek_wrapped FROM orgs WHERE id = ?").bind(&v.org_id).fetch_one(&state.db.r).await?;
     let dek = state.keys.unwrap_dek(&v.org_id, &wrapped)?;
-    let stream = state.store.open(&dek, &storage_key).await?;
+    let size = size as u64;
+    let range = parse_range(headers.get(header::RANGE).and_then(|v| v.to_str().ok()), size);
+    if let Some(Err(())) = range {
+        let mut res = Response::new(Body::empty());
+        *res.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
+        res.headers_mut().insert(
+            header::CONTENT_RANGE,
+            HeaderValue::from_str(&format!("bytes */{size}")).map_err(anyhow::Error::from)?,
+        );
+        return Ok(res);
+    }
+    let range = range.map(|r| r.expect("unsatisfiable handled above"));
+    let body = match range {
+        Some((a, b)) => Body::from_stream(state.store.open_range(&dek, &storage_key, a, b).await?),
+        None => Body::from_stream(state.store.open(&dek, &storage_key).await?),
+    };
 
     let html = is_html(&path);
-    if html {
+    // Browsers don't range-request documents; logging partial reads would only add noise.
+    if html && range.is_none() {
         let email: Option<String> = sqlx::query_scalar("SELECT email FROM users WHERE id = ?")
             .bind(&user_id)
             .fetch_optional(&state.db.r)
@@ -125,9 +171,23 @@ async fn serve_path(
         tx.commit().await?;
     }
 
-    let mut res = Response::new(Body::from_stream(stream));
-    *res.status_mut() = StatusCode::OK;
+    let org_hosts = crate::web::org::content_hosts(&state.db.r, &v.org_id).await?;
+    let mut res = Response::new(body);
+    *res.status_mut() = if range.is_some() { StatusCode::PARTIAL_CONTENT } else { StatusCode::OK };
     let h = res.headers_mut();
+    h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    match range {
+        Some((a, b)) => {
+            h.insert(header::CONTENT_LENGTH, HeaderValue::from(b - a + 1));
+            h.insert(
+                header::CONTENT_RANGE,
+                HeaderValue::from_str(&format!("bytes {a}-{b}/{size}")).map_err(anyhow::Error::from)?,
+            );
+        }
+        None => {
+            h.insert(header::CONTENT_LENGTH, HeaderValue::from(size));
+        }
+    }
     match content_type(&path) {
         Some(ct) => {
             h.insert(header::CONTENT_TYPE, HeaderValue::from_static(ct));
@@ -137,13 +197,16 @@ async fn serve_path(
             h.insert(header::CONTENT_DISPOSITION, HeaderValue::from_static("attachment"));
         }
     }
-    h.insert(header::CONTENT_LENGTH, HeaderValue::from(size));
     h.insert(
         header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_str(&content_csp(&state)).map_err(anyhow::Error::from)?,
+        HeaderValue::from_str(&content_csp(&state, &org_hosts)).map_err(anyhow::Error::from)?,
     );
     h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
-    h.insert("cross-origin-resource-policy", HeaderValue::from_static("same-origin"));
+    // The sandboxed document has an opaque origin, so its own subresource loads and
+    // fetches are cross-origin. The capability in the path is the credential, and
+    // cookies are never read here, so allowing cross-origin reads grants nothing new.
+    h.insert("cross-origin-resource-policy", HeaderValue::from_static("cross-origin"));
+    h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
     h.insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static(if html { "private, no-store" } else { "private, max-age=3600, immutable" }),
@@ -154,6 +217,18 @@ async fn serve_path(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ranges() {
+        assert_eq!(parse_range(None, 100), None);
+        assert_eq!(parse_range(Some("bytes=0-9"), 100), Some(Ok((0, 9))));
+        assert_eq!(parse_range(Some("bytes=90-"), 100), Some(Ok((90, 99))));
+        assert_eq!(parse_range(Some("bytes=-10"), 100), Some(Ok((90, 99))));
+        assert_eq!(parse_range(Some("bytes=50-500"), 100), Some(Ok((50, 99))));
+        assert_eq!(parse_range(Some("bytes=100-"), 100), Some(Err(())));
+        assert_eq!(parse_range(Some("bytes=0-1,5-6"), 100), None);
+        assert_eq!(parse_range(Some("items=0-1"), 100), None);
+    }
 
     #[test]
     fn unknown_extensions_are_not_typed() {

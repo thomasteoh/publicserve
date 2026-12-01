@@ -56,6 +56,8 @@ pub async fn index(State(state): State<AppState>, user: CurrentUser) -> AppResul
 }
 
 pub async fn account(State(state): State<AppState>, user: CurrentUser) -> AppResult<Markup> {
+    let display_name: Option<String> =
+        sqlx::query_scalar("SELECT display_name FROM users WHERE id = ?").bind(&user.id).fetch_one(&state.db.r).await?;
     let sessions: Vec<(String, i64, i64, Option<String>, Option<String>)> = sqlx::query_as(
         "SELECT id, created_at, last_seen_at, ip, user_agent FROM sessions \
          WHERE user_id = ? AND revoked_at IS NULL AND expires_at > ? ORDER BY last_seen_at DESC",
@@ -70,7 +72,14 @@ pub async fn account(State(state): State<AppState>, user: CurrentUser) -> AppRes
         Some(&user),
         html! {
             h1 { "Account" }
-            div.card { p { "Signed in as " strong { (user.email) } } }
+            div.card {
+                p { "Signed in as " strong { (user.email) } }
+                form.inline method="post" action="/account/name" {
+                    (ui::csrf(&user))
+                    label { "Display name" input type="text" name="display_name" value=(display_name.as_deref().unwrap_or("")) maxlength="80" placeholder="Shown instead of your email"; }
+                    button.secondary type="submit" { "Save" }
+                }
+            }
             h2 { "Active sessions" }
             table {
                 tr { th { "Started" } th { "Last seen" } th { "IP" } th { "Browser" } th { "" } }
@@ -127,6 +136,40 @@ pub async fn revoke_session(
         &state.keys,
         &user.actor(&client),
         Event::ok(PLATFORM, "auth.session_revoked").target("session", &id),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Redirect::to("/account").into_response())
+}
+
+#[derive(Deserialize)]
+pub struct NameForm {
+    #[serde(rename = "_csrf")]
+    csrf: String,
+    display_name: String,
+}
+
+pub async fn set_name(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    client: Client,
+    Form(f): Form<NameForm>,
+) -> AppResult<Response> {
+    user.check_csrf(&f.csrf)?;
+    let name = f.display_name.trim();
+    if name.chars().count() > 80 || name.chars().any(|c| c.is_control()) {
+        return Err(AppError::BadRequest("Display names can be up to 80 characters.".into()));
+    }
+    let value = (!name.is_empty()).then_some(name);
+    let mut tx = state.db.w.begin().await?;
+    sqlx::query("UPDATE users SET display_name = ? WHERE id = ?").bind(value).bind(&user.id).execute(&mut *tx).await?;
+    audit::append(
+        &mut tx,
+        &state.keys,
+        &user.actor(&client),
+        Event::ok(PLATFORM, "user.display_name_changed")
+            .target("user", &user.id)
+            .detail(serde_json::json!({"to": value})),
     )
     .await?;
     tx.commit().await?;

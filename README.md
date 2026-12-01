@@ -2,7 +2,7 @@
 
 Self-hosted portal for HTML reports. Publish rendered Quarto, pandoc or notebook output, control who reads it, and keep a tamper-evident record of every read.
 
-Website: https://thomasteoh.github.io/publicserve/
+Website and docs: https://thomasteoh.github.io/publicserve/
 
 One Rust binary in a 12 MB static distroless image. SQLite and encrypted report files live on one volume. `PRD.md` governs scope.
 
@@ -35,6 +35,18 @@ curl -fsS -X POST "$PUBLICSERVE_URL/api/v1/reports/q3-board-pack/versions" \
   -H "X-PublicServe-Title: Q3 board pack" \
   -H "X-PublicServe-Promote: true" \
   --data-binary @_output/report.html
+```
+
+Or use the GitHub Action:
+
+```yaml
+- uses: thomasteoh/publicserve/publish@main
+  with:
+    url: https://reports.example.com
+    token: ${{ secrets.PUBLICSERVE_TOKEN }}
+    slug: q3-board-pack
+    file: report.html
+    title: Q3 board pack
 ```
 
 Send `application/zip` for a multi-file site. Self-contained output (`embed-resources: true` in Quarto) works best.

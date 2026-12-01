@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Administer · PublicServe docs</title>
+<meta name="description" content="Platform and organisation administration in PublicServe.">
+<meta name="referrer" content="no-referrer">
+<link rel="icon" href="../img/mark.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../style.css">
+</head>
+<body>
+
+<header class="nav">
+  <div class="wrap">
+    <a class="brand" href="../"><img src="../img/mark.svg" alt=""> PublicServe</a>
+    <nav>
+      <a href="../#how">How it works</a>
+      <a href="../#features">Features</a>
+      <a href="../security.html">Security</a>
+      <a href="./">Docs</a>
+      <a class="btn-sm" href="https://github.com/thomasteoh/publicserve">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<div class="docs">
+  <aside>
+    <nav>
+      <strong>Docs</strong>
+        <a href="index.html">Overview</a>
+        <a href="operator.html">Run it</a>
+        <a href="admin.html" class="here">Administer</a>
+        <a href="publisher.html">Publish</a>
+      <strong>More</strong>
+      <a href="../security.html">Security model</a>
+      <a href="https://github.com/thomasteoh/publicserve/blob/main/docs/audit-events.md">Audit events</a>
+      <a href="https://github.com/thomasteoh/publicserve/blob/main/PRD.md">Product requirements</a>
+    </nav>
+  </aside>
+  <article>
+<h1>Administer</h1>
+<p class="lead">Two kinds of admin. Platform admins run the instance and its organisations. Org admins run everything inside one organisation.</p>
+
+<h2>Platform admins</h2>
+<p>The first platform admin is the bootstrap address. Add others on the platform admin page. You can't remove yourself, so there's always at least one.</p>
+<h3>Create an organisation</h3>
+<p>Give it a name, a URL slug and the email of its first admin. They get an invitation email and become an org admin when they first sign in. An org must always have at least one admin, so you can't remove the last one; invite a replacement first.</p>
+<h3>What you can and can't see</h3>
+<p>You see each organisation's name, status, member count and admins. You can't see its spaces, reports, ordinary members or audit log. If you need to read an org's reports, ask one of its admins to add you as a member. That addition is recorded in the org's own audit log, so the org can see it happened.</p>
+<h3>Suspend an organisation</h3>
+<p>Suspending blocks its members from it and stops its tokens publishing. Nothing is deleted, and reactivating restores everything.</p>
+<h3>Disable a person</h3>
+<p>Look someone up by their exact email under <strong>Find a user</strong>. Disabling signs them out everywhere and blocks sign-in, while keeping their memberships for if you re-enable them. There's deliberately no list of every user on the instance.</p>
+<h3>Background jobs and the platform audit log</h3>
+<p>The platform admin page lists each background job's last run and result, with a button to run one now. The platform audit log records sign-ins, organisation changes and platform admin actions.</p>
+
+<h2>Org admins</h2>
+<h3>Members and roles</h3>
+<table>
+  <tr><th>Org role</th><th>Can</th></tr>
+  <tr><td>admin</td><td>Everything in the org: members, spaces, tokens, settings, audit log, and every space's content</td></tr>
+  <tr><td>member</td><td>See only the spaces they've been added to, with the role they have there</td></tr>
+  <tr><td>auditor</td><td>Read and export the audit log. Can't see spaces or content</td></tr>
+</table>
+<p>Adding someone sends them an invitation email. They accept by signing in. Removing a member takes away their space roles too and ends their access on their next request.</p>
+
+<h3>Spaces</h3>
+<p>Spaces are closed: only people you add, and org admins, know a space exists. Add org members to a space with one of three roles.</p>
+<table>
+  <tr><th>Space role</th><th>Read</th><th>Publish and promote</th><th>Rename, change slug, withdraw, archive</th><th>Manage members</th></tr>
+  <tr><td>reader</td><td>✓</td><td></td><td></td><td></td></tr>
+  <tr><td>publisher</td><td>✓</td><td>✓</td><td>rename only</td><td></td></tr>
+  <tr><td>manager</td><td>✓</td><td>✓</td><td>✓</td><td>✓</td></tr>
+</table>
+<p>Org admins can also rename a space, delete one once it's empty, and move a report to another space. Before a move, PublicServe lists who will gain and lose access.</p>
+
+<h3>Publish tokens</h3>
+<p>Tokens let CI publish without a person signing in. Each one belongs to one space, expires within a year, and can only publish: a stolen token can't read anything. The token is shown once, on the page where you create it. Revoke it from the same page; that takes effect on the next request.</p>
+
+<h3>Settings: hosts report content may load from</h3>
+<p>By default, reports can't load anything from other websites. That stops a report sending what it can see somewhere else, and stops a CDN learning who reads which report. If your reports load libraries from a CDN, list its origin here, one per line, such as <code>https://cdn.plot.ly</code>. Reports can also send requests to listed hosts, so keep the list short. Self-contained reports need nothing.</p>
+
+<h3>The audit log</h3>
+<p>Every sign-in to your org, membership change, publish, setting change and report view is recorded, chained to the event before it with an HMAC. Export it as JSON Lines from the audit page. Reading and exporting the log are recorded too. The full list of events is in <a href="https://github.com/thomasteoh/publicserve/blob/main/docs/audit-events.md">audit-events.md</a>.</p>
+
+  </article>
+</div>
+
+<footer>
+  <div class="wrap">
+    <a class="brand" href="../"><img src="../img/mark.svg" alt="" width="24" height="24"> PublicServe</a>
+    <span>MIT licensed. Written in Rust.</span>
+    <div class="links">
+      <a href="../security.html">Security</a>
+      <a href="https://github.com/thomasteoh/publicserve">GitHub</a>
+    </div>
+  </div>
+</footer>
+
+</body>
+</html>

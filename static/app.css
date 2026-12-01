@@ -29,10 +29,10 @@ td.actions form { display: inline; }
 form.stack label { display: block; margin: .6rem 0 .2rem; font-weight: 600; font-size: .9rem; }
 form.inline { display: flex; gap: .5rem; flex-wrap: wrap; align-items: end; }
 form.inline label { display: flex; flex-direction: column; font-size: .85rem; font-weight: 600; gap: .2rem; }
-input[type=text], input[type=email], input[type=number], select, input[type=file] {
+input[type=text], input[type=email], input[type=number], select, input[type=file], textarea {
   font: inherit; padding: .45rem .6rem; border: 1px solid var(--line); border-radius: 6px; background: #fff; min-width: 12rem;
 }
-form.stack input, form.stack select { width: 100%; }
+form.stack input, form.stack select, form.stack textarea { width: 100%; }
 button { font: inherit; padding: .45rem .9rem; border-radius: 6px; border: 1px solid var(--accent); background: var(--accent); color: var(--accent-fg); cursor: pointer; }
 button.link { background: none; border: 0; color: var(--accent); padding: 0; text-decoration: underline; }
 button.secondary { background: #fff; color: var(--accent); }
