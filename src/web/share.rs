@@ -28,7 +28,7 @@ use crate::net::Client;
 use crate::perm::{SpaceCtx, readable_report, space_ctx};
 use crate::state::AppState;
 use crate::web::org::sharing;
-use crate::web::space::{CAP_TTL_SECS, SANDBOX};
+use crate::web::space::{CAP_TTL_SECS, sandbox};
 use crate::web::{CsrfForm, ui};
 
 const PASSCODE_WINDOW: Duration = Duration::from_secs(15 * 60);
@@ -46,13 +46,23 @@ pub fn routes() -> Router<AppState> {
 /// URL of a version's entry page under a capability. Absolute when report content
 /// has its own origin, otherwise a path on the app's origin.
 pub fn content_src(state: &AppState, cap: &str, version_id: &str, entrypoint: &str) -> String {
-    let entry: String = entrypoint
-        .split('/')
-        .map(|seg| url::form_urlencoded::byte_serialize(seg.as_bytes()).collect::<String>())
-        .collect::<Vec<_>>()
-        .join("/");
+    let entry: String = entrypoint.split('/').map(encode_segment).collect::<Vec<_>>().join("/");
     let origin = state.cfg.content_origin.as_deref().unwrap_or("");
     format!("{origin}/c/{cap}/{version_id}/{entry}")
+}
+
+/// Percent-encodes one path segment. Form encoding would turn spaces into `+`,
+/// which a path doesn't decode.
+fn encode_segment(seg: &str) -> String {
+    let mut out = String::with_capacity(seg.len());
+    for b in seg.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 // --- Management panel on the report page --------------------------------------
@@ -325,6 +335,7 @@ async fn grantee_view(
         None => None,
     };
     let following = crate::web::notify::is_subscribed(&state.db.r, &user.id, "report", &r.id).await?;
+    let popups = crate::web::org::content_policy(&state.db.r, &r.org_id).await?.popups;
     let frame = current
         .as_ref()
         .map(|(v, entry, _)| content_src(&state, &state.keys.mint_cap(&user.id, v, now() + CAP_TTL_SECS), v, entry));
@@ -337,7 +348,7 @@ async fn grantee_view(
             (crate::web::notify::button(&user, "report", &r.id, following, &format!("/r/{}", r.id)))
         }
         @if let Some(src) = frame {
-            iframe.report title=(r.title) sandbox=(SANDBOX) allow="fullscreen" referrerpolicy="no-referrer" src=(src) {}
+            iframe.report title=(r.title) sandbox=(sandbox(popups)) allow="fullscreen" referrerpolicy="no-referrer" src=(src) {}
         } @else {
             main { p.muted { "No version has been published yet." } }
         }
@@ -586,8 +597,15 @@ async fn render_link(state: &AppState, link: &LiveLink) -> AppResult<Response> {
     .fetch_optional(&state.db.r)
     .await?
     .ok_or(AppError::NotFound)?;
-    let cap_expiry = (now() + CAP_TTL_SECS).min(link.expires_at);
-    let src = content_src(state, &state.keys.mint_cap(&format!("L{}", link.id), version, cap_expiry), version, &entry);
+    // Each opening gets its own capability. The first document it loads counts
+    // as the view (see serve.rs), so link previews that never load the report
+    // don't use one up, and pages within one opening count once. A limited link's
+    // opening lasts half an hour rather than two.
+    let ttl = if link.max_views.is_some() { 30 * 60 } else { CAP_TTL_SECS };
+    let cap_expiry = (now() + ttl).min(link.expires_at);
+    let principal = format!("L{}-{}", link.id, crate::crypto::random_alnum(12));
+    let src = content_src(state, &state.keys.mint_cap(&principal, version, cap_expiry), version, &entry);
+    let popups = crate::web::org::content_policy(&state.db.r, &link.org_id).await?.popups;
     Ok(noindex(
         ui::shell(&title, None, "wide", html! {
             div.viewer-bar {
@@ -596,7 +614,7 @@ async fn render_link(state: &AppState, link: &LiveLink) -> AppResult<Response> {
                 span.badge { "shared link" }
                 span.muted { "Available until " (ui::fmt_time(link.expires_at)) ". Views are recorded." }
             }
-            iframe.report title=(title) sandbox=(SANDBOX) allow="fullscreen" referrerpolicy="no-referrer" src=(src) {}
+            iframe.report title=(title) sandbox=(sandbox(popups)) allow="fullscreen" referrerpolicy="no-referrer" src=(src) {}
         })
         .into_response(),
     ))

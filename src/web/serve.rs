@@ -3,7 +3,7 @@
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use serde_json::json;
@@ -15,7 +15,8 @@ use crate::error::{AppError, AppResult};
 use crate::net::Client;
 use crate::perm::{ReadableVersion, readable_version};
 use crate::state::AppState;
-use crate::web::space::SANDBOX;
+use crate::web::org::ContentPolicy;
+use crate::web::space::sandbox;
 
 pub fn routes() -> Router<AppState> {
     Router::new().route("/c/{cap}/{version}/", get(serve_root)).route("/c/{cap}/{version}/{*path}", get(serve))
@@ -49,33 +50,38 @@ pub fn content_type(path: &str) -> Option<&'static str> {
     })
 }
 
-pub fn content_csp(state: &AppState, org_hosts: &[String]) -> String {
+pub fn content_csp(state: &AppState, policy: &ContentPolicy) -> String {
     // 'self' is ambiguous for an opaque origin, so name the content origin too.
     let own = state.cfg.content_base();
     let app = &state.cfg.base_origin;
-    let extra = state.cfg.content_allowed_hosts.iter().chain(org_hosts).cloned().collect::<Vec<_>>().join(" ");
+    let extra = state.cfg.content_allowed_hosts.iter().chain(&policy.hosts).cloned().collect::<Vec<_>>().join(" ");
+    let sandbox = sandbox(policy.popups);
+    // `webrtc 'block'` is ignored by browsers that don't know it yet; where it's
+    // supported it closes the peer-connection channel CSP otherwise can't.
     format!(
-        "sandbox {SANDBOX}; default-src 'self' {own} data: blob: 'unsafe-inline' 'unsafe-eval' {extra}; \
-         connect-src 'self' {own} {extra}; form-action 'none'; base-uri 'self'; frame-ancestors {app}"
+        "sandbox {sandbox}; default-src 'self' {own} data: blob: 'unsafe-inline' 'unsafe-eval' {extra}; \
+         connect-src 'self' {own} {extra}; form-action 'none'; base-uri 'self'; frame-ancestors {app}; webrtc 'block'"
     )
 }
 
 async fn serve_root(
     state: State<AppState>,
     client: Client,
+    method: Method,
     headers: HeaderMap,
     Path((cap, version)): Path<(String, String)>,
 ) -> AppResult<Response> {
-    serve_path(state, client, headers, cap, version, String::new()).await
+    serve_path(state, client, method, headers, cap, version, String::new()).await
 }
 
 async fn serve(
     state: State<AppState>,
     client: Client,
+    method: Method,
     headers: HeaderMap,
     Path((cap, version, path)): Path<(String, String, String)>,
 ) -> AppResult<Response> {
-    serve_path(state, client, headers, cap, version, path).await
+    serve_path(state, client, method, headers, cap, version, path).await
 }
 
 /// Parses a single `bytes=` range against a file of `size` bytes.
@@ -108,6 +114,7 @@ pub fn parse_range(header: Option<&str>, size: u64) -> Option<Result<(u64, u64),
 async fn serve_path(
     State(state): State<AppState>,
     client: Client,
+    method: Method,
     headers: HeaderMap,
     cap: String,
     version: String,
@@ -115,9 +122,11 @@ async fn serve_path(
 ) -> AppResult<Response> {
     let principal = state.keys.verify_cap(&cap, &version, now()).ok_or(AppError::NotFound)?;
     // Re-check access on every request so revocation is immediate. User ids are
-    // ULIDs and never start with 'L', so the prefix marks a share link.
+    // ULIDs and never start with 'L', so the prefix marks a share link; after the
+    // link id comes the nonce for this opening of it.
     let (v, link) = match principal.strip_prefix('L') {
-        Some(link_id) => {
+        Some(rest) => {
+            let (link_id, nonce) = rest.split_once('-').ok_or(AppError::NotFound)?;
             let link = crate::web::share::live_link(&state.db.r, link_id).await?.ok_or(AppError::NotFound)?;
             if link.version() != Some(version.as_str()) {
                 return Err(AppError::NotFound);
@@ -137,24 +146,31 @@ async fn serve_path(
                 space_id: String::new(),
                 report_id: link.report_id.clone(),
             };
-            (v, Some(link))
+            (v, Some((link, nonce.to_string())))
         }
         None => (readable_version(&state.db.r, &principal, &version).await?.ok_or(AppError::NotFound)?, None),
     };
     let user_id = principal;
 
     let path = if path.is_empty() || path.ends_with('/') { format!("{path}index.html") } else { path };
-    let (storage_key, size): (String, i64) =
-        sqlx::query_as("SELECT storage_key, size FROM version_files WHERE version_id = ? AND path = ?")
-            .bind(&version)
-            .bind(&path)
-            .fetch_optional(&state.db.r)
-            .await?
-            .ok_or(AppError::NotFound)?;
+    let (storage_key, size, entrypoint): (String, i64, String) = sqlx::query_as(
+        "SELECT f.storage_key, f.size, v.entrypoint FROM version_files f JOIN versions v ON v.id = f.version_id \
+         WHERE f.version_id = ? AND f.path = ?",
+    )
+    .bind(&version)
+    .bind(&path)
+    .fetch_optional(&state.db.r)
+    .await?
+    .ok_or(AppError::NotFound)?;
 
     let dek = state.org_dek(&v.org_id).await?;
     let size = size as u64;
-    let range = parse_range(headers.get(header::RANGE).and_then(|v| v.to_str().ok()), size);
+    // A document is any page, plus the entry file whatever its type. Opening one
+    // is what gets audited and counted, so documents are always served whole: a
+    // range request would otherwise read the page without either.
+    let document = is_html(&path) || path == entrypoint;
+    let range =
+        if document { None } else { parse_range(headers.get(header::RANGE).and_then(|v| v.to_str().ok()), size) };
     if let Some(Err(())) = range {
         let mut res = Response::new(Body::empty());
         *res.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
@@ -170,11 +186,10 @@ async fn serve_path(
         None => Body::from_stream(state.store.open(&dek, &storage_key).await?),
     };
 
-    let html = is_html(&path);
-    // Browsers don't range-request documents; logging partial reads would only add noise.
-    if html && range.is_none() {
+    // HEAD returns headers only, so it neither counts nor gets recorded.
+    if document && method != Method::HEAD {
         let actor = match &link {
-            Some(l) => Actor {
+            Some((l, _)) => Actor {
                 kind: "link",
                 id: Some(l.id.clone()),
                 label: Some(l.label.clone()),
@@ -196,20 +211,32 @@ async fn serve_path(
             }
         };
         let mut tx = state.db.w.begin().await?;
-        if let Some(l) = &link {
-            // Count the view in the same transaction as its audit event. A link past
-            // its limit stops here; assets of a page already open still load.
-            let counted = sqlx::query(
-                "UPDATE share_links SET views = views + 1 WHERE id = ? AND revoked_at IS NULL \
-                 AND expires_at > unixepoch() AND (max_views IS NULL OR views < max_views)",
+        if let Some((l, nonce)) = &link {
+            // The first document an opening loads counts the view, in the same
+            // transaction as its audit event. Later pages of that opening don't.
+            let first = sqlx::query(
+                "INSERT INTO share_link_views (link_id, nonce, first_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
             )
             .bind(&l.id)
+            .bind(nonce)
+            .bind(now())
             .execute(&mut *tx)
             .await?
-            .rows_affected();
-            if counted == 0 {
-                tx.rollback().await?;
-                return Ok((StatusCode::GONE, "This link has reached its view limit.").into_response());
+            .rows_affected()
+                == 1;
+            if first {
+                let counted = sqlx::query(
+                    "UPDATE share_links SET views = views + 1 WHERE id = ? AND revoked_at IS NULL \
+                     AND expires_at > unixepoch() AND (max_views IS NULL OR views < max_views)",
+                )
+                .bind(&l.id)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+                if counted == 0 {
+                    tx.rollback().await?;
+                    return Ok(used_up());
+                }
             }
         }
         audit::append(
@@ -224,11 +251,13 @@ async fn serve_path(
         tx.commit().await?;
     }
 
-    let org_hosts = crate::web::org::content_hosts(&state.db.r, &v.org_id).await?;
+    let policy = crate::web::org::content_policy(&state.db.r, &v.org_id).await?;
     let mut res = Response::new(body);
     *res.status_mut() = if range.is_some() { StatusCode::PARTIAL_CONTENT } else { StatusCode::OK };
     let h = res.headers_mut();
-    h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if !document {
+        h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    }
     match range {
         Some((a, b)) => {
             h.insert(header::CONTENT_LENGTH, HeaderValue::from(b - a + 1));
@@ -246,13 +275,15 @@ async fn serve_path(
             h.insert(header::CONTENT_TYPE, HeaderValue::from_static(ct));
         }
         None => {
+            // A neutral name, so a publisher can't hand readers `invoice.exe`
+            // from this site's address.
             h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
-            h.insert(header::CONTENT_DISPOSITION, HeaderValue::from_static("attachment"));
+            h.insert(header::CONTENT_DISPOSITION, HeaderValue::from_static("attachment; filename=\"download.bin\""));
         }
     }
     h.insert(
         header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_str(&content_csp(&state, &org_hosts)).map_err(anyhow::Error::from)?,
+        HeaderValue::from_str(&content_csp(&state, &policy)).map_err(anyhow::Error::from)?,
     );
     h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
     // The sandboxed document has an opaque origin, so its own subresource loads and
@@ -265,9 +296,21 @@ async fn serve_path(
     }
     h.insert(
         header::CACHE_CONTROL,
-        HeaderValue::from_static(if html { "private, no-store" } else { "private, max-age=3600, immutable" }),
+        HeaderValue::from_static(if document { "private, no-store" } else { "private, max-age=3600, immutable" }),
     );
     Ok(res.into_response())
+}
+
+/// Shown inside the report frame when a share link ran out between opening and loading.
+fn used_up() -> Response {
+    let page = "<!doctype html><meta charset=utf-8><title>View limit reached</title>\
+                <body style=\"font:16px system-ui,sans-serif;margin:3rem;color:#333\">\
+                <h1 style=\"font-size:1.3rem\">This link has reached its view limit</h1>\
+                <p>Ask whoever sent it for a new one.</p></body>";
+    let mut r = (StatusCode::GONE, page).into_response();
+    r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
+    r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    r
 }
 
 #[cfg(test)]

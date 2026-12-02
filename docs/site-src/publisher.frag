@@ -22,6 +22,7 @@
 <ul>
   <li><strong>Uses localStorage, sessionStorage or cookies.</strong> Reports run in a sandbox where those throw an error, so a script that uses them without a <code>try</code> stops partway. Some htmlwidgets and map tile caches do this.</li>
   <li><strong>Loads scripts or styles from another site.</strong> Blocked unless an org admin allows the host. Render self-contained to avoid it.</li>
+  <li><strong>Opens links in a new tab.</strong> Blocked unless an org admin allows new windows. Links that open in the same frame still work.</li>
 </ul>
 
 <h2>Publish from the browser</h2>

@@ -468,12 +468,39 @@ async fn audit_export(
 }
 
 /// Origins this org's report content may load from, on top of the global list.
-pub async fn content_hosts(pool: &sqlx::SqlitePool, org_id: &str) -> sqlx::Result<Vec<String>> {
-    let raw: Option<String> = sqlx::query_scalar("SELECT content_hosts FROM org_settings WHERE org_id = ?")
-        .bind(org_id)
-        .fetch_optional(pool)
-        .await?;
-    Ok(raw.unwrap_or_default().split_whitespace().map(str::to_string).collect())
+/// What an org's report content may do beyond the sandbox's defaults.
+#[derive(Debug, Default)]
+pub struct ContentPolicy {
+    /// Extra origins report content may load from and send requests to.
+    pub hosts: Vec<String>,
+    /// Whether report code may open new windows.
+    pub popups: bool,
+}
+
+pub async fn content_policy(pool: &sqlx::SqlitePool, org_id: &str) -> sqlx::Result<ContentPolicy> {
+    let row: Option<(String, bool)> =
+        sqlx::query_as("SELECT content_hosts, allow_popups FROM org_settings WHERE org_id = ?")
+            .bind(org_id)
+            .fetch_optional(pool)
+            .await?;
+    let (raw, popups) = row.unwrap_or_default();
+    // Re-check stored hosts too, so anything saved before the rules tightened
+    // can't widen the policy.
+    let hosts = raw.split_whitespace().filter(|h| parse_hosts(h).is_ok()).map(str::to_string).collect();
+    Ok(ContentPolicy { hosts, popups })
+}
+
+/// A DNS name: letters, digits and hyphens in dot-separated labels.
+fn valid_hostname(host: &str) -> bool {
+    host.len() <= 253
+        && host.contains('.')
+        && host.split('.').all(|l| {
+            !l.is_empty()
+                && l.len() <= 63
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
 }
 
 /// Parses one https origin per line. Rejects anything that isn't a bare origin.
@@ -482,7 +509,7 @@ pub fn parse_hosts(raw: &str) -> AppResult<Vec<String>> {
     for line in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
         let u: url::Url = line.parse().map_err(|_| bad(format!("{line} isn't a URL.")))?;
         if u.scheme() != "https"
-            || u.host_str().is_none()
+            || !u.host_str().is_some_and(valid_hostname)
             || u.path() != "/"
             || u.query().is_some()
             || !u.username().is_empty()
@@ -507,7 +534,7 @@ async fn settings_page(
 ) -> AppResult<Markup> {
     let org = org_ctx(&state.db.r, &user.id, &slug).await?;
     org.require_admin()?;
-    let hosts = content_hosts(&state.db.r, &org.id).await?;
+    let ContentPolicy { hosts, popups } = content_policy(&state.db.r, &org.id).await?;
     let global = &state.cfg.content_allowed_hosts;
     let sh = sharing(&state.db.r, &org.id).await?;
     let (live_grants, live_links) = live_shares(&state.db.r, &org.id).await?;
@@ -533,6 +560,11 @@ async fn settings_page(
                     (ui::csrf(&user))
                     label for="hosts" { "One https origin per line" }
                     textarea #hosts name="content_hosts" rows="5" placeholder="https://cdn.plot.ly" { (hosts.join("\n")) }
+                    label { input type="checkbox" name="allow_popups" value="1" checked[popups]; " Reports may open new windows" }
+                    p.muted {
+                        "Some reports open links in a new tab. Allowing that also lets report code open any website "
+                        "and pass it whatever the report can see, so only turn it on if you trust everyone who publishes here."
+                    }
                     button type="submit" { "Save" }
                 }
             }
@@ -601,6 +633,7 @@ struct SettingsForm {
     #[serde(rename = "_csrf")]
     csrf: String,
     content_hosts: String,
+    allow_popups: Option<String>,
 }
 
 async fn save_settings(
@@ -614,14 +647,16 @@ async fn save_settings(
     org.require_admin()?;
     user.check_csrf(&f.csrf)?;
     let new = parse_hosts(&f.content_hosts)?;
-    let old = content_hosts(&state.db.r, &org.id).await?;
+    let popups = f.allow_popups.is_some();
+    let old = content_policy(&state.db.r, &org.id).await?;
     let mut tx = state.db.w.begin().await?;
     sqlx::query(
-        "INSERT INTO org_settings (org_id, content_hosts) VALUES (?, ?) \
-         ON CONFLICT (org_id) DO UPDATE SET content_hosts = excluded.content_hosts",
+        "INSERT INTO org_settings (org_id, content_hosts, allow_popups) VALUES (?, ?, ?) \
+         ON CONFLICT (org_id) DO UPDATE SET content_hosts = excluded.content_hosts, allow_popups = excluded.allow_popups",
     )
     .bind(&org.id)
     .bind(new.join(" "))
+    .bind(popups)
     .execute(&mut *tx)
     .await?;
     audit::append(
@@ -629,10 +664,22 @@ async fn save_settings(
         &state.keys,
         &user.actor(&client),
         Event::ok(&org.id, "org.settings_changed").target("org", &org.id).detail(json!({
-            "setting": "content_hosts", "from": old, "to": new,
+            "setting": "content_hosts", "from": old.hosts, "to": new,
         })),
     )
     .await?;
+    if popups != old.popups {
+        audit::append(
+            &mut tx,
+            &state.keys,
+            &user.actor(&client),
+            Event::ok(&org.id, "org.settings_changed").target("org", &org.id).detail(json!({
+                "setting": "allow_popups", "from": old.popups, "to": popups,
+                "severity": if popups { "high" } else { "normal" },
+            })),
+        )
+        .await?;
+    }
     tx.commit().await?;
     Ok(Redirect::to(&format!("/o/{}/settings", org.slug)).into_response())
 }

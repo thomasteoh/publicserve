@@ -82,6 +82,32 @@ jobs:
           for i in $(seq 1 30); do python3 e2e/azurite-container.py publicserve | grep -q 201 && break; sleep 2; done
       - run: cargo test --locked --test stores --test sources
 
+  sandbox:
+    # Drives a real browser against a dev server to check what report code can do.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+      - name: Install Playwright
+        run: |
+          mkdir -p /tmp/pw && cd /tmp/pw && npm init -y >/dev/null && npm install --no-audit --no-fund playwright@1
+          npx playwright install --with-deps chromium
+      - run: cargo build --locked
+      - name: Run sandbox probe
+        run: |
+          export PUBLICSERVE_DEV=1 PUBLICSERVE_BASE_URL=http://127.0.0.1:18090 PUBLICSERVE_LISTEN=127.0.0.1:18090
+          export PUBLICSERVE_MASTER_KEY="$(target/debug/publicserve gen-key)" PUBLICSERVE_DATA_DIR="$(mktemp -d)"
+          export PUBLICSERVE_BOOTSTRAP_ADMIN_EMAIL=root@example.com
+          target/debug/publicserve > /tmp/ps.log 2>&1 &
+          for i in $(seq 1 30); do curl -fs http://127.0.0.1:18090/healthz && break; sleep 1; done
+          NODE_PATH=/tmp/pw/node_modules PS_LOG=/tmp/ps.log PS_OUT=/tmp node e2e/sandbox-probe.js
+      - if: failure()
+        run: tail -100 /tmp/ps.log
+
   docker:
     runs-on: ubuntu-24.04
     steps:

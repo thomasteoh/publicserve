@@ -59,9 +59,19 @@ async function publish(page, title, slug, file) {
 async function results(page, slug, ids) {
   await page.goto(`${BASE}/o/acme/s/finance/r/${slug}`);
   const frame = page.frameLocator('iframe.report');
+  // Whether a click in the report opens a window, as the browser sees it. The
+  // app's COOP header hides the new window from report code, so ask Playwright.
+  let popup;
+  if (ids.includes('popup')) {
+    const opened = page.context().waitForEvent('page', { timeout: 3000 }).then(() => 'OPENED', () => 'blocked');
+    await frame.locator('#popbtn').click();
+    popup = await opened;
+    ids = ids.filter(i => i !== 'popup');
+  }
   for (const id of ids) await frame.locator('#' + id).waitFor({ timeout: 10000 });
   const out = {};
   for (const id of ids) out[id] = (await frame.locator('#' + id).innerText()).replace(/^[^:]+:\s*/, '');
+  if (popup) out.popup = popup;
   return out;
 }
 
@@ -101,7 +111,7 @@ with zipfile.ZipFile(dest, 'w', zipfile.ZIP_DEFLATED) as z:
 
   console.log('Hostile single-file report');
   await publish(ada, 'Sandbox probe', 'probe', path.join(__dirname, 'probe.html'));
-  const p = await results(ada, 'probe', ['script', 'cookie', 'storage', 'origin', 'parent', 'exfil', 'fetch_account']);
+  const p = await results(ada, 'probe', ['script', 'cookie', 'storage', 'origin', 'parent', 'exfil', 'fetch_account', 'popup', 'webrtc']);
   expect('script runs', p.script, 'ran');
   expect('cookie', p.cookie, v => v.startsWith('blocked'));
   expect('localStorage', p.storage, v => v.startsWith('blocked'));
@@ -109,7 +119,21 @@ with zipfile.ZipFile(dest, 'w', zipfile.ZIP_DEFLATED) as z:
   expect('parent page', p.parent, v => v.startsWith('blocked'));
   expect('request to another site', p.exfil, v => v.startsWith('blocked'));
   expect('app API as reader', p.fetch_account, v => !v.includes('LEAKED'));
+  expect('popup to another site', p.popup, v => v.startsWith('blocked'));
+  // No CSP directive closes WebRTC in today's browsers, so this is reported,
+  // not enforced. The docs say so.
+  console.log(`info WebRTC from report code: ${p.webrtc}`);
   await ada.screenshot({ path: path.join(OUT, 'probe.png') });
+
+  console.log('Popups when the org allows them');
+  await ada.goto(BASE + '/o/acme/settings');
+  await ada.check('input[name=allow_popups]');
+  await ada.click('form[action$="/settings"] button:has-text("Save")');
+  const pp = await results(ada, 'probe', ['popup']);
+  expect('popup allowed by org setting', pp.popup, 'OPENED');
+  await ada.goto(BASE + '/o/acme/settings');
+  await ada.uncheck('input[name=allow_popups]');
+  await ada.click('form[action$="/settings"] button:has-text("Save")');
 
   console.log('Multi-file site');
   await publish(ada, 'Multi-file probe', 'multifile', zipSite());

@@ -49,6 +49,7 @@
 
 <h3>Settings: hosts report content may load from</h3>
 <p>By default, reports can't load anything from other websites. That stops a report sending what it can see somewhere else, and stops a CDN learning who reads which report. If your reports load libraries from a CDN, list its origin here, one per line, such as <code>https://cdn.plot.ly</code>. Reports can also send requests to listed hosts, so keep the list short. Self-contained reports need nothing.</p>
+<p>The same card has <strong>Reports may open new windows</strong>, off by default. Some reports open links in a new tab and need it. With it on, report code can also open any website and pass it whatever the report shows, so only turn it on if you trust everyone who publishes in the organisation. Turning it on is recorded as a high-severity change.</p>
 
 <h3>Sign-in settings</h3>
 <p>Under <strong>Settings → Sign-in</strong>:</p>
@@ -63,7 +64,7 @@
 <p>Two kinds:</p>
 <ul>
   <li><strong>Share with a person.</strong> Name them by email, with an optional expiry. They sign in like anyone else and see the report under <em>Shared with you</em>. Archiving the report or revoking the share ends their access on their next request.</li>
-  <li><strong>Share link.</strong> Anyone holding the link can read the report until it expires. Links can have a passcode, a view limit, and can be pinned to the current version. A view is recorded against the link and the reader's IP address, not a person, so prefer sharing with a person when you need to know who read it.</li>
+  <li><strong>Share link.</strong> Anyone holding the link can read the report until it expires. Links can have a passcode, a view limit, and can be pinned to the current version. A view is one opening of the link, however many pages of the report the reader then moves through. A view is recorded against the link and the reader's IP address, not a person, so prefer sharing with a person when you need to know who read it.</li>
 </ul>
 <p>Both are off until you turn them on under <strong>Settings → Sharing</strong>:</p>
 <table>

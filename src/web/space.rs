@@ -23,8 +23,12 @@ use crate::web::{CsrfForm, ui};
 
 pub const SPACE_ROLES: [&str; 3] = ["manager", "publisher", "reader"];
 pub const CAP_TTL_SECS: i64 = 2 * 3600;
-/// Sandbox tokens for report content. Never `allow-same-origin`. PRD section 8.3.
-pub const SANDBOX: &str = "allow-scripts allow-popups allow-downloads";
+/// Sandbox tokens for report content. Never `allow-same-origin`. Popups only
+/// where the org allows them, because a new window can carry data anywhere.
+/// PRD section 8.3.
+pub fn sandbox(popups: bool) -> &'static str {
+    if popups { "allow-scripts allow-popups allow-downloads" } else { "allow-scripts allow-downloads" }
+}
 
 pub fn routes() -> Router<AppState> {
     let upload_limit = DefaultBodyLimit::max(MAX_UPLOAD_BYTES as usize + 1024 * 1024);
@@ -442,6 +446,7 @@ async fn view(
         None => current.as_deref().and_then(|c| versions.iter().find(|x| x.0 == c)),
     };
     let base = format!("{}/r/{}", s.base(), report);
+    let popups = crate::web::org::content_policy(&state.db.r, &s.org.id).await?.popups;
     let frame_src = shown.map(|v| {
         let cap = state.keys.mint_cap(&user.id, &v.0, now() + CAP_TTL_SECS);
         crate::web::share::content_src(&state, &cap, &v.0, &v.2)
@@ -550,7 +555,7 @@ async fn view(
                 }
             }
             @if let Some(src) = frame_src {
-                iframe.report title=(title) sandbox=(SANDBOX) allow="fullscreen" referrerpolicy="no-referrer" src=(src) {}
+                iframe.report title=(title) sandbox=(sandbox(popups)) allow="fullscreen" referrerpolicy="no-referrer" src=(src) {}
             } @else {
                 main { p.muted { "No version has been published yet." } }
             }

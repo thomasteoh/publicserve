@@ -100,6 +100,11 @@ async fn housekeeping(state: &AppState) -> anyhow::Result<String> {
         .execute(&state.db.w)
         .await?
         .rows_affected();
+    // Share link openings only matter while their capability lasts.
+    sqlx::query("DELETE FROM share_link_views WHERE first_at < ?")
+        .bind(t - crate::web::space::CAP_TTL_SECS)
+        .execute(&state.db.w)
+        .await?;
 
     let mut temps = 0;
     let mut dir = tokio::fs::read_dir(&state.store.tmp).await?;

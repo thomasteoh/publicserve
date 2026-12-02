@@ -149,7 +149,7 @@ CREATE TABLE share_links (
 - **URL** is `/l/{prefix}_{secret}`, with the secret stored as an HMAC like API tokens. Links always expire, so there's no public-forever mode. Making a report public is a different product decision and isn't in this plan.
 - **Passcode** is optional unless policy requires it, hashed with argon2id because people choose short ones. Attempts are limited to 5 per link per IP per 15 minutes. A wrong passcode and a dead link look identical.
 - **Viewing** reuses the capability mechanism with a second kind of principal: the cap names `L{link_id}` instead of a user id. `verify_cap` stays the same; `serve.rs` branches on the principal kind and checks the link is live, the version matches, and views remain. One code path for both is what keeps link viewing inside the same sandbox, CSP and audit as everything else.
-- **View counting** happens on HTML entry documents only, in the same transaction as the `content.view` event. Past `max_views` the link returns 410.
+- **View counting** happens once per opening of the link: the first document loaded under that opening's capability counts, in the same transaction as the `content.view` event. Past `max_views` the link returns 410. (Changed after the December 2026 review; it originally counted every HTML load.)
 - **Responses** to link pages add `X-Robots-Tag: noindex, nofollow`.
 - **Audit** events carry `actor_type = link`, the link label and the IP. A link view can't name a person, and the creation page says so.
 

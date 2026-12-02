@@ -107,7 +107,7 @@ async fn publisher_uploads_and_reader_sees_it_sandboxed() {
     publish_html(&t, &mut w.carol).await;
 
     let page = t.get(&mut w.bob, "/o/acme/s/finance/r/q3").await.text();
-    assert!(page.contains("sandbox=\"allow-scripts allow-popups allow-downloads\""));
+    assert!(page.contains("sandbox=\"allow-scripts allow-downloads\""), "no popups unless the org allows them");
     assert!(!page.contains("allow-same-origin"));
     let src = iframe_src(&page);
 
@@ -116,7 +116,7 @@ async fn publisher_uploads_and_reader_sees_it_sandboxed() {
     assert_eq!(r.status, StatusCode::OK);
     assert_eq!(r.text(), REPORT);
     let csp = r.header("content-security-policy").unwrap();
-    assert!(csp.starts_with("sandbox allow-scripts allow-popups allow-downloads;"));
+    assert!(csp.starts_with("sandbox allow-scripts allow-downloads;"), "{csp}");
     assert!(!csp.contains("allow-same-origin"));
     assert!(csp.contains("form-action 'none'"));
     assert_eq!(r.header("referrer-policy"), Some("no-referrer"));
@@ -212,7 +212,7 @@ async fn multi_file_reports_serve_relative_assets_under_the_capability() {
     assert_eq!(r.status, StatusCode::OK);
     assert_eq!(r.header("content-type"), Some("text/css; charset=utf-8"));
     let bin = t.get(&mut Browser::default(), &src.replace("/index.html", "/data.bin")).await;
-    assert_eq!(bin.header("content-disposition"), Some("attachment"));
+    assert_eq!(bin.header("content-disposition"), Some("attachment; filename=\"download.bin\""));
 }
 
 #[tokio::test]
@@ -703,22 +703,34 @@ async fn share_links_count_views_and_stop() {
     let link = make_link(&t, &mut w.ada, &[("max_views", "2")]).await;
 
     let mut anon = Browser::default();
-    let page = t.get(&mut anon, &link).await;
-    assert_eq!(page.status, StatusCode::OK);
-    assert_eq!(page.header("x-robots-tag"), Some("noindex, nofollow"));
-    let src = iframe_src(&page.text());
-    assert!(src.starts_with("/c/L"), "{src}");
-    let first = t.get(&mut anon, &src).await;
+    // Three openings before anything loads: a link preview, say, or tabs.
+    let mut srcs = Vec::new();
+    for _ in 0..3 {
+        let page = t.get(&mut anon, &link).await;
+        assert_eq!(page.status, StatusCode::OK);
+        assert_eq!(page.header("x-robots-tag"), Some("noindex, nofollow"));
+        srcs.push(iframe_src(&page.text()));
+    }
+    let (a, b, c) = (srcs[0].clone(), srcs[1].clone(), srcs[2].clone());
+    assert!(a.starts_with("/c/L"), "{a}");
+    assert_eq!(views(&t).await, 0, "opening the link page alone doesn't use a view");
+    let first = t.get(&mut anon, &a).await;
     assert_eq!(first.text(), REPORT);
-    assert_eq!(t.get(&mut anon, &src).await.status, StatusCode::OK);
-    assert_eq!(t.get(&mut anon, &src).await.status, StatusCode::GONE, "third view is over the limit");
+    assert_eq!(t.get(&mut anon, &a).await.status, StatusCode::OK, "reloading the same opening");
+    assert_eq!(views(&t).await, 1);
+    assert_eq!(t.get(&mut anon, &b).await.status, StatusCode::OK);
+    assert_eq!(views(&t).await, 2);
+    let over = t.get(&mut anon, &c).await;
+    assert_eq!(over.status, StatusCode::GONE, "third opening is over the limit");
+    assert!(over.text().contains("view limit"));
+    assert_eq!(t.get(&mut anon, &a).await.status, StatusCode::OK, "an opening already counted keeps working");
     assert_eq!(t.get(&mut anon, &link).await.status, StatusCode::NOT_FOUND);
 
     let actors: Vec<String> = sqlx::query_scalar("SELECT actor_type FROM audit_events WHERE action = 'content.view'")
         .fetch_all(&t.state.db.r)
         .await
         .unwrap();
-    assert_eq!(actors, ["link", "link"]);
+    assert_eq!(actors, ["link"; 4], "every page load is recorded, counted or not");
     // A tampered token is a dead link, not an error.
     let bad = format!("{}x", link);
     assert_eq!(t.get(&mut anon, &bad).await.status, StatusCode::NOT_FOUND);
@@ -905,4 +917,129 @@ async fn search_finds_only_what_you_can_read() {
     );
     // Auditors read no content, so they find nothing.
     assert!(!t.get(&mut w.audrey, "/search?q=q3").await.text().contains("Q3 board pack"));
+}
+
+async fn views(t: &TestApp) -> i64 {
+    sqlx::query_scalar("SELECT views FROM share_links").fetch_one(&t.state.db.r).await.unwrap()
+}
+
+// --- Content controls (December 2026 review) ---------------------------------------------
+
+async fn content_views(t: &TestApp) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM audit_events WHERE action = 'content.view'")
+        .fetch_one(&t.state.db.r)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn range_and_head_requests_cant_read_documents_unrecorded() {
+    let t = TestApp::new().await;
+    let mut w = world(&t).await;
+    publish_html(&t, &mut w.carol).await;
+    let src = iframe_src(&t.get(&mut w.bob, "/o/acme/s/finance/r/q3").await.text());
+
+    let before = content_views(&t).await;
+    let r = t.send(&mut Browser::default(), Request::get(&src).header(header::RANGE, "bytes=0-"), Body::empty()).await;
+    assert_eq!(r.status, StatusCode::OK, "documents ignore Range");
+    assert_eq!(r.text(), REPORT);
+    assert_eq!(r.header("accept-ranges"), None);
+    assert_eq!(content_views(&t).await, before + 1, "and the read is recorded");
+
+    let r = t.send(&mut Browser::default(), Request::head(&src), Body::empty()).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(content_views(&t).await, before + 1, "HEAD reads nothing, so records nothing");
+
+    // Share links: HEAD doesn't use up a view, and Range doesn't dodge one.
+    set_sharing(&t, &mut w.ada, false, "", true, false).await;
+    let link = make_link(&t, &mut w.ada, &[("max_views", "1")]).await;
+    let mut anon = Browser::default();
+    let a = iframe_src(&t.get(&mut anon, &link).await.text());
+    let b = iframe_src(&t.get(&mut anon, &link).await.text());
+    assert_eq!(t.send(&mut anon, Request::head(&a), Body::empty()).await.status, StatusCode::OK);
+    assert_eq!(views(&t).await, 0);
+    let r = t.send(&mut anon, Request::get(&a).header(header::RANGE, "bytes=0-"), Body::empty()).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(views(&t).await, 1);
+    let r = t.send(&mut anon, Request::get(&b).header(header::RANGE, "bytes=0-"), Body::empty()).await;
+    assert_eq!(r.status, StatusCode::GONE);
+}
+
+#[tokio::test]
+async fn non_html_entry_points_are_recorded_and_odd_names_load() {
+    let t = TestApp::new().await;
+    let mut w = world(&t).await;
+    let csrf = t.csrf(&mut w.carol).await;
+    let svg = b"<svg xmlns='http://www.w3.org/2000/svg'><text>Q3</text></svg>";
+    let zip = zip_of(&[("chart.svg", svg), ("Board Pack.html", b"<p>pack</p>")]);
+    let r = upload(
+        &t,
+        &mut w.carol,
+        "/o/acme/s/finance/reports",
+        &[("_csrf", &csrf), ("title", "Chart"), ("slug", "chart"), ("entrypoint", "chart.svg")],
+        ("c.zip", &zip),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let src = iframe_src(&t.get(&mut w.bob, "/o/acme/s/finance/r/chart").await.text());
+    assert!(src.ends_with("/chart.svg"));
+    let before = content_views(&t).await;
+    assert_eq!(t.get(&mut Browser::default(), &src).await.status, StatusCode::OK);
+    assert_eq!(content_views(&t).await, before + 1);
+
+    let r = upload(
+        &t,
+        &mut w.carol,
+        "/o/acme/s/finance/reports",
+        &[("_csrf", &csrf), ("title", "Pack"), ("slug", "pack")],
+        ("Board Pack.html", b"<p>pack</p>"),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let src = iframe_src(&t.get(&mut w.bob, "/o/acme/s/finance/r/pack").await.text());
+    let r = t.get(&mut Browser::default(), &src).await;
+    assert_eq!(r.status, StatusCode::OK, "{src}");
+}
+
+#[tokio::test]
+async fn popups_are_an_org_choice_and_hosts_must_be_real_names() {
+    let t = TestApp::new().await;
+    let mut w = world(&t).await;
+    publish_html(&t, &mut w.carol).await;
+    let csrf = t.csrf(&mut w.ada).await;
+    for bad in ["https://*/", "https://x;script-src/", "https://localhost/", "https://-x.com/"] {
+        let r = t.post(&mut w.ada, "/o/acme/settings", &[("_csrf", &csrf), ("content_hosts", bad)]).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    let r = t
+        .post(
+            &mut w.ada,
+            "/o/acme/settings",
+            &[("_csrf", &csrf), ("content_hosts", "https://cdn.plot.ly"), ("allow_popups", "1")],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    let page = t.get(&mut w.bob, "/o/acme/s/finance/r/q3").await.text();
+    assert!(page.contains("sandbox=\"allow-scripts allow-popups allow-downloads\""));
+    let r = t.get(&mut Browser::default(), &iframe_src(&page)).await;
+    let csp = r.header("content-security-policy").unwrap().to_string();
+    assert!(csp.starts_with("sandbox allow-scripts allow-popups allow-downloads;"), "{csp}");
+    assert!(csp.contains("https://cdn.plot.ly"));
+    let high: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_events WHERE action = 'org.settings_changed' AND detail LIKE '%allow_popups%high%'",
+    )
+    .fetch_one(&t.state.db.r)
+    .await
+    .unwrap();
+    assert_eq!(high, 1);
+
+    // A wildcard stored before the rules tightened is ignored.
+    sqlx::query("UPDATE org_settings SET content_hosts = 'https://* https://cdn.plot.ly'")
+        .execute(&t.state.db.w)
+        .await
+        .unwrap();
+    let r =
+        t.get(&mut Browser::default(), &iframe_src(&t.get(&mut w.bob, "/o/acme/s/finance/r/q3").await.text())).await;
+    let csp = r.header("content-security-policy").unwrap();
+    assert!(!csp.contains("https://* "), "{csp}");
 }

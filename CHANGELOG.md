@@ -4,7 +4,7 @@ PublicServe follows semantic versioning. Database migrations run on start-up and
 
 ## Unreleased
 
-Fixes from the December 2026 security review. One migration; no configuration changes.
+Fixes from the December 2026 security review. Migrations run on start-up; no configuration changes. One behaviour change for existing orgs: report popups start off (see Report content).
 
 ### Roles
 - Making a member an auditor now takes them out of their spaces and ends their shared reports. Before, they kept reading content. The migration cleans up existing auditors, and the access rule ignores space and share rows for auditors regardless.
@@ -16,6 +16,16 @@ Fixes from the December 2026 security review. One migration; no configuration ch
 - The bootstrap address only works for the first sign-in. Previously it became platform admin again whenever no active platform admin existed. `publicserve add-platform-admin EMAIL` is the recovery path. Before the bootstrap, provider sign-in is limited to the bootstrap address too.
 - Each view of the authenticator setup page shows a new key tied to that session, valid for 15 minutes. A key seen in another session can't be the one someone enrols.
 - Only a confirmed authenticator passes the second step or issues recovery codes. Turning two-step sign-in off and getting new recovery codes are now rate limited.
+
+### Report content
+- Report code can no longer open new windows unless an org admin allows it under Settings. A popup could carry anything the report sees to any site. Reports that open links in a new tab need the setting. **Behaviour change for existing orgs**: it starts off.
+- Documents (pages, and the entry file whatever its type) ignore `Range` and are always served whole, so a partial request can't read one without the read being recorded and counted. `HEAD` no longer uses up a share-link view.
+- Share-link views count once per opening of the link rather than once per page, so a three-view link on a multi-page site gives three visits. Link previews that never load the report don't use a view. A view-limited opening lasts 30 minutes.
+- Org content hosts must be real DNS names; `https://*` and values that could add a CSP directive are refused, and stored values are re-checked when used.
+- Files of unknown type download as `download.bin` instead of under the publisher's name.
+- Entry files with spaces in their names load (they were encoded as `+`).
+- The content policy sends `webrtc 'block'`. Browsers don't enforce it yet; the security page now says WebRTC is open to report code.
+- CI runs the browser sandbox probe, which now also checks popups and reports WebRTC.
 
 ### Erasure
 - Erasing someone also removes their authenticator, recovery codes and sign-in provider links, records the removal in each org's audit log, and the account can't be re-enabled. The migration removes these for accounts already erased.

@@ -37,7 +37,7 @@
     <h2>In short</h2>
     <ul>
       <li><strong>Only the people you choose can open a report.</strong> Access is checked every time a page or file loads, so removing someone takes effect immediately.</li>
-      <li><strong>A report can't harm the person reading it.</strong> Reports run in a sandbox: their charts work, but they can't see the reader's login or send data anywhere.</li>
+      <li><strong>A report can't harm the person reading it.</strong> Reports run in a sandbox: their charts work, but they can't see the reader's login, and the ordinary ways of sending data elsewhere are blocked. The one channel browsers don't yet let a site close is described below.</li>
       <li><strong>Whoever runs the server can't read your reports.</strong> Files are encrypted with a separate key for each organisation, and the server's administrator can't see inside organisations.</li>
       <li><strong>The access record shows if it's been tampered with.</strong> Every event is chained to the one before, and the chain can be checked offline.</li>
       <li><strong>Your data stays where you put it.</strong> PublicServe runs on your infrastructure and talks only to the email server you give it.</li>
@@ -45,10 +45,11 @@
     <p>The rest of this page is the detail, for security reviewers.</p>
 
     <h2>Report content runs sandboxed</h2>
-    <p>The viewer shows a report inside an iframe with <code>sandbox="allow-scripts allow-popups allow-downloads"</code>. The report's own responses carry the same sandbox in their <code>Content-Security-Policy</code>, so it applies even when someone opens the content URL directly.</p>
+    <p>The viewer shows a report inside an iframe with <code>sandbox="allow-scripts allow-downloads"</code>, plus <code>allow-popups</code> only for organisations that turn it on. The report's own responses carry the same sandbox in their <code>Content-Security-Policy</code>, so it applies even when someone opens the content URL directly.</p>
     <p>Leaving out <code>allow-same-origin</code> puts the report in an opaque origin. Its script runs, so Plotly, D3 and htmlwidgets work. But it can't read cookies or local storage, can't touch the page around it, and can't make authenticated calls to PublicServe. That one missing token is the whole security property. There's no setting to add it back, and there won't be.</p>
     <p>By default the content policy also blocks loading from or sending to any other host, and blocks form submissions. That stops a report from sending what it can see somewhere else, and it stops a CDN learning who reads which report. Organisations whose reports pull libraries from a CDN can allow those hosts by name.</p>
-    <div class="note">The repository's <code>e2e/sandbox-probe.js</code> publishes a report that tries each of these escapes and checks the results in Chromium. Script runs; cookie, storage, parent page, API and external requests are all blocked.</div>
+    <p>Two channels need saying plainly. Opening a new window would let report code carry what it can see to any website, so popups are off unless an org admin allows them, and turning them on is recorded as a high-severity change. WebRTC is the other: a script can contact a STUN or TURN server of its choosing, and no content policy directive stops that in today's browsers. PublicServe sends the proposed <code>webrtc 'block'</code> directive so browsers that adopt it close the channel. Until then, report code that can read a report can leak it by that route, so only let people you trust publish.</p>
+    <div class="note">The repository's <code>e2e/sandbox-probe.js</code> publishes a report that tries each of these escapes and checks the results in Chromium. Script runs; cookie, storage, parent page, API, external requests and popups are all blocked. It also reports whether WebRTC got out. CI runs it on every push.</div>
 
     <h2>Capability URLs, re-checked on every request</h2>
     <p>A sandboxed document's requests count as cross-site, so browsers don't send the session cookie with them. Instead, the viewer gives the iframe a URL containing a capability: the reader's id, an expiry two hours out, and an HMAC over both plus the version id. Relative links inside the report keep that prefix, which is how a multi-file site's stylesheets and images load.</p>
@@ -59,7 +60,7 @@
     <ul>
       <li><strong>Sharing with a person</strong> adds one condition to the permission check that every read already goes through. The person signs in like anyone else, sees only that report, and loses access the moment the share is revoked or the report archived.</li>
       <li><strong>Share links</strong> always expire. The secret is stored as an HMAC, like publish tokens. Optional passcodes are hashed with Argon2id, and wrong guesses are limited to five per link per IP every 15 minutes. A wrong passcode and a dead link look the same. Link pages tell search engines not to index them.</li>
-      <li>A link view uses the same capability mechanism as a signed-in view, so shared content runs in the same sandbox under the same content policy. Each view is counted and audited in one transaction against the link and the reader's IP. A link stops at its view limit, and revoking it stops it on the next request.</li>
+      <li>A link view uses the same capability mechanism as a signed-in view, so shared content runs in the same sandbox under the same content policy. Each opening of the link gets its own capability, and the first page it loads counts the view, in the same transaction as the audit event. Moving around a multi-page report is one view, and link previews that never load the report don't use one. Every page load is audited against the link and the reader's IP. Pages are always served whole, so a range request can't read one without it being counted. A link stops at its view limit, and revoking it stops it on the next request.</li>
     </ul>
     <p>A share link is a bearer credential. Anyone it's forwarded to can use it until it expires. Use a passcode sent separately, a view limit, or a share with a named person when that matters.</p>
 
