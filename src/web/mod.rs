@@ -50,6 +50,8 @@ pub fn router(state: AppState) -> Router {
         .route("/account/name", post(home::set_name))
         .route("/account/export.json", get(home::export))
         .route("/account/delete", post(home::delete_account))
+        .route("/account/link/{id}", post(login::oidc_link))
+        .route("/account/identities/{provider}/unlink", post(home::unlink_identity))
         .merge(platform::routes())
         .merge(org::routes())
         .merge(space::routes())

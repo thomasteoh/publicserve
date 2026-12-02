@@ -55,8 +55,19 @@ Fixes from the December 2026 security review. Migrations run on start-up; no con
 - `rotate-keys --revoke-old`, for a key that may have been exposed, stops every API token and share link made under earlier keys.
 - Docs no longer say org admins can verify exports offline; that needs the master key.
 
-### Erasure
-- Erasing someone also removes their authenticator, recovery codes and sign-in provider links, records the removal in each org's audit log, and the account can't be re-enabled. The migration removes these for accounts already erased.
+### Erasure and personal data
+- Erasing someone also removes their authenticator, recovery codes and sign-in provider links, clears their name and note from queued update emails, records the removal in each org's audit log, and the account can't be re-enabled. The migration removes these for accounts already erased.
+- The platform audit chain now has retention: `PUBLICSERVE_PLATFORM_AUDIT_RETENTION_DAYS`, default 730 days.
+- The data export adds sign-in providers, authenticator status, share links and API tokens the person made, their update emails, and events about them as well as by them.
+- The database overwrites deleted rows (`secure_delete`) and checkpoints the WAL after deleting an organisation. The docs now say plainly that a deleted org's files stay decryptable from backups until the database backups taken before the deletion expire.
+- Recovery codes are twelve characters (about 60 bits) and stored as keyed hashes, so a copy of the database can't be searched for them. Existing codes keep working.
+
+### Sign-in providers
+- **Configuration change**: `PUBLICSERVE_OIDC_<ID>_TRUST_EMAIL` now requires `PUBLICSERVE_OIDC_<ID>_ALLOWED_DOMAINS`, the domains that directory owns. `_ALLOWED_DOMAINS` can also limit any provider.
+- Platform admins and anyone with an authenticator app aren't linked to a provider by email any more. They link it from their account page after signing in, where any provider can now be linked or unlinked.
+- `_SATISFIES_MFA` no longer skips the second step for people who have their own authenticator.
+- The first sign-in to a new instance must use an email link.
+- Email addresses must be ASCII, so look-alike characters can't fold into someone else's address.
 
 ## 0.6.0
 

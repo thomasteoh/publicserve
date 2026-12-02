@@ -243,6 +243,16 @@ impl KeyRing {
         self.retired.get(&version).map(|(r, _)| mac_with(&r.audit, &[prev, body]))
     }
 
+    /// A recovery code's stored form: an HMAC bound to the user, under the audit
+    /// key of the version it was made with. Audit keys are kept for good, so
+    /// codes survive any rotation, and a copy of the database alone can't be
+    /// searched for them.
+    pub fn recovery_mac_for(&self, version: i64, user_id: &str, code: &str) -> Option<Vec<u8>> {
+        let key =
+            if version == self.current.version { &self.current.audit } else { &self.retired.get(&version)?.0.audit };
+        Some(mac_with(key, &[b"recovery-code v1|", user_id.as_bytes(), b"|", code.as_bytes()]))
+    }
+
     pub fn token_mac_for(&self, version: i64, secret: &str) -> Option<Vec<u8>> {
         if version == self.current.version {
             return Some(self.current.token_mac(secret));

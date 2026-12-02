@@ -187,7 +187,12 @@ pub fn removal(state: &AppState, name: String) -> Cookie<'static> {
 // --- Users -------------------------------------------------------------------
 
 pub fn normalise_email(raw: &str) -> Option<String> {
-    let e = raw.trim().to_lowercase();
+    // ASCII only: Unicode case folding maps some characters (the Kelvin sign,
+    // for one) onto ASCII letters, which would let a look-alike match an account.
+    if !raw.is_ascii() {
+        return None;
+    }
+    let e = raw.trim().to_ascii_lowercase();
     let (local, domain) = e.split_once('@')?;
     let ok = !local.is_empty()
         && domain.contains('.')

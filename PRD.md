@@ -94,6 +94,7 @@ Every secret can come from `NAME` or from a file at `NAME_FILE`, for Docker and 
 | `PUBLICSERVE_TRUSTED_PROXIES` | no | CIDRs whose `X-Forwarded-For` is believed. Default none, so audit records the socket peer |
 | `PUBLICSERVE_AUDIT_IP` | no | `full` (default), `truncated` (/24 and /48) or `none` |
 | `PUBLICSERVE_CONTENT_ALLOWED_HOSTS` | no | Extra origins report content may load from, such as `https://cdn.plot.ly`. Default none |
+| `PUBLICSERVE_PLATFORM_AUDIT_RETENTION_DAYS` | no | Platform chain retention in days. Default 730, minimum 90, 0 keeps everything |
 | `PUBLICSERVE_MASTER_KEY_PREVIOUS` | no | Old master key during rotation |
 | `PUBLICSERVE_CONTENT_URL` | no | Separate origin for report content, on a different site from the base URL |
 | `PUBLICSERVE_STORE` | no | `s3://bucket/prefix` or `az://container/prefix` for report files. Default is local disk under the data directory |
@@ -338,7 +339,7 @@ Content encryption:
 
 - Each org gets a random 256-bit data key at creation, stored wrapped under the KEK (AES-256-GCM, with the org id as associated data).
 - Each file is encrypted in 64 KiB chunks with AES-256-GCM. The nonce is a random 7-byte prefix plus a 4-byte chunk counter plus a last-chunk flag. The associated data binds each file to its storage key, so swapping two files on disk fails decryption.
-- Deleting an org deletes its wrapped key. The content becomes unreadable at once, whatever happens to backups.
+- Deleting an org deletes its wrapped key from the live database, which runs with `secure_delete` on and checkpoints the WAL afterwards. Content backups become unreadable once every database backup taken before the deletion has expired, because those still hold the wrapped key. Operators who need a faster guarantee should keep database backups for a shorter time than content backups.
 
 Rotation: set the new key in `PUBLICSERVE_MASTER_KEY` and the old one in `PUBLICSERVE_MASTER_KEY_PREVIOUS`, then run `publicserve rotate-keys`. In one transaction it rewraps every org data key and stores the old version's audit and token keys in the database, wrapped under the new key. Audit events, API tokens and share links record the key version they were made under, so all of them keep verifying through any number of rotations, and the previous key is only needed while the command runs.
 
@@ -348,7 +349,7 @@ Rotation: set the new key in `PUBLICSERVE_MASTER_KEY` and the old one in `PUBLIC
 - **No third-party calls** except the SMTP server you configure. No telemetry, no update checks, no fonts or scripts from CDNs in the app UI.
 - **Readers aren't exposed to third parties.** The content CSP blocks third-party loads by default (section 8.3).
 - **Separation of duties.** The operator can't read content on disk (encryption), the platform admin can't read it through the app (section 5), and auditors can't read content at all.
-- **Erasure.** Deleting a user removes their email, name and memberships. Audit events stay until retention removes them, because the log can't be edited without breaking its chain; see D4 in `docs/build-plan.md`. Deleting an org, after a 14-day grace period, removes its data key, so its content is unreadable even from backups.
+- **Erasure.** Deleting a user removes their email, name and memberships. Audit events stay until retention removes them, because the log can't be edited without breaking its chain; see D4 in `docs/build-plan.md`. Deleting an org, after a 14-day grace period, removes its data key, so its content can't be read from content backups once older database backups have expired. Erasure also removes authenticator secrets, recovery codes and provider links, clears the person's name and note from queued emails, and is recorded in each org they belonged to. The platform chain has its own retention (`PUBLICSERVE_PLATFORM_AUDIT_RETENTION_DAYS`).
 - **Data subject export.** A user can download everything held about them as JSON from their account page.
 
 ## 12. Operations

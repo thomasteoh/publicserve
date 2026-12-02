@@ -30,6 +30,9 @@ pub struct Config {
     pub trusted_proxies: Vec<IpNet>,
     pub audit_ip: AuditIp,
     pub content_allowed_hosts: Vec<String>,
+    /// Days of platform audit history to keep (sign-ins, admin changes). 0 keeps
+    /// everything. At least 90.
+    pub platform_audit_retention_days: i64,
     /// Separate origin for report content, on a different site from `base_url`.
     pub content_origin: Option<String>,
     /// Extra S3 or Azure endpoints sources may use (for MinIO, R2, sovereign
@@ -122,6 +125,13 @@ impl Config {
             Some(other) => bail!("PUBLICSERVE_AUDIT_IP must be full, truncated or none, got {other}"),
         };
 
+        let platform_audit_retention_days: i64 = match var("PUBLICSERVE_PLATFORM_AUDIT_RETENTION_DAYS")? {
+            Some(v) => v.trim().parse().context("PUBLICSERVE_PLATFORM_AUDIT_RETENTION_DAYS is a number of days")?,
+            None => 730,
+        };
+        if platform_audit_retention_days != 0 && platform_audit_retention_days < 90 {
+            bail!("PUBLICSERVE_PLATFORM_AUDIT_RETENTION_DAYS must be 0 (keep everything) or at least 90");
+        }
         let content_allowed_hosts = match var("PUBLICSERVE_CONTENT_ALLOWED_HOSTS")? {
             Some(v) => v
                 .split([',', ' '])
@@ -194,6 +204,7 @@ impl Config {
             trusted_proxies,
             audit_ip,
             content_allowed_hosts,
+            platform_audit_retention_days,
             dev,
         })
     }

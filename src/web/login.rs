@@ -379,7 +379,32 @@ pub async fn oidc_start(
     jar: CookieJar,
     Path(id): Path<String>,
 ) -> AppResult<Response> {
-    let p = provider(&state, &id)?;
+    begin_oidc(&state, &client, jar, &id, None).await
+}
+
+/// Links a provider to the signed-in account, so later sign-ins through it
+/// reach this account whatever email the provider reports.
+pub async fn oidc_link(
+    State(state): State<AppState>,
+    user: crate::auth::CurrentUser,
+    client: Client,
+    jar: CookieJar,
+    Path(id): Path<String>,
+    axum::Form(f): axum::Form<CsrfForm>,
+) -> AppResult<Response> {
+    user.check_csrf(&f.csrf)?;
+    begin_oidc(&state, &client, jar, &id, Some(&user.id)).await
+}
+
+async fn begin_oidc(
+    state: &AppState,
+    client: &Client,
+    jar: CookieJar,
+    id: &str,
+    link_user: Option<&str>,
+) -> AppResult<Response> {
+    let id = id.to_string();
+    let p = provider(state, &id)?;
     let ip_key = format!("oidc-ip:{}", client.ip.map(|i| i.to_string()).unwrap_or_default());
     if !state.limiter.allow(&ip_key, 30, WINDOW) {
         return Err(AppError::TooManyRequests);
@@ -394,17 +419,21 @@ pub async fn oidc_start(
     let (state_token, nonce, verifier, binding) = (random_token(), random_token(), random_token(), random_token());
     let t = now();
     sqlx::query("DELETE FROM oidc_logins WHERE created_at < ?").bind(t - OIDC_TTL_SECS).execute(&state.db.w).await?;
-    sqlx::query("INSERT INTO oidc_logins (state_hash, provider, nonce, verifier, browser_hash, created_at) VALUES (?,?,?,?,?,?)")
-        .bind(sha256(state_token.as_bytes()))
-        .bind(&id)
-        .bind(&nonce)
-        .bind(&verifier)
-        .bind(sha256(binding.as_bytes()))
-        .bind(t)
-        .execute(&state.db.w)
-        .await?;
-    let url = crate::oidc::authorize_url(p, &d, &redirect_uri(&state, &id), &state_token, &nonce, &verifier);
-    let jar = jar.add(auth::cookie(&state, oidc_cookie_name(&state), binding, Some(OIDC_TTL_SECS)));
+    sqlx::query(
+        "INSERT INTO oidc_logins (state_hash, provider, nonce, verifier, browser_hash, created_at, link_user_id) \
+         VALUES (?,?,?,?,?,?,?)",
+    )
+    .bind(sha256(state_token.as_bytes()))
+    .bind(&id)
+    .bind(&nonce)
+    .bind(&verifier)
+    .bind(sha256(binding.as_bytes()))
+    .bind(t)
+    .bind(link_user)
+    .execute(&state.db.w)
+    .await?;
+    let url = crate::oidc::authorize_url(p, &d, &redirect_uri(state, &id), &state_token, &nonce, &verifier);
+    let jar = jar.add(auth::cookie(state, oidc_cookie_name(state), binding, Some(OIDC_TTL_SECS)));
     Ok((jar, Redirect::to(&url)).into_response())
 }
 
@@ -419,6 +448,7 @@ pub async fn oidc_callback(
     State(state): State<AppState>,
     client: Client,
     jar: CookieJar,
+    crate::auth::MaybeUser(current): crate::auth::MaybeUser,
     Path(id): Path<String>,
     Query(q): Query<CallbackQuery>,
 ) -> AppResult<Response> {
@@ -432,14 +462,15 @@ pub async fn oidc_callback(
     }
     let (Some(code), Some(st)) = (q.code, q.state) else { return Ok(fail("The sign-in response was incomplete.")) };
 
-    let row: Option<(String, String, Vec<u8>, i64)> = sqlx::query_as(
-        "DELETE FROM oidc_logins WHERE state_hash = ? AND provider = ? RETURNING nonce, verifier, browser_hash, created_at",
+    let row: Option<(String, String, Vec<u8>, i64, Option<String>)> = sqlx::query_as(
+        "DELETE FROM oidc_logins WHERE state_hash = ? AND provider = ? \
+         RETURNING nonce, verifier, browser_hash, created_at, link_user_id",
     )
     .bind(sha256(st.as_bytes()))
     .bind(&id)
     .fetch_optional(&state.db.w)
     .await?;
-    let Some((nonce, verifier, browser_hash, created)) = row.filter(|r| r.3 > now() - OIDC_TTL_SECS) else {
+    let Some((nonce, verifier, browser_hash, created, link_user)) = row.filter(|r| r.3 > now() - OIDC_TTL_SECS) else {
         return Ok(fail("That sign-in attempt expired or was already used. Start again from the sign-in page."));
     };
     let same_browser =
@@ -476,6 +507,53 @@ pub async fn oidc_callback(
             .bind(&claims.subject)
             .fetch_optional(&mut *tx)
             .await?;
+
+    // Linking from the account page: attach this provider account to the person
+    // who's signed in, then go back. Their own session is the consent.
+    if let Some(uid) = link_user {
+        let Some(me) = current.filter(|u| u.id == uid) else {
+            tx.rollback().await?;
+            return Ok(fail("Sign in to PublicServe first, then link the provider from your account page."));
+        };
+        match linked {
+            Some(other) if other != me.id => {
+                tx.rollback().await?;
+                return Ok(fail(&format!(
+                    "That {} account is already linked to another PublicServe account.",
+                    p.label
+                )));
+            }
+            Some(_) => {}
+            None => {
+                sqlx::query(
+                    "INSERT INTO user_identities (issuer, subject, user_id, provider, created_at) VALUES (?,?,?,?,?)",
+                )
+                .bind(&claims.issuer)
+                .bind(&claims.subject)
+                .bind(&me.id)
+                .bind(&id)
+                .bind(now())
+                .execute(&mut *tx)
+                .await?;
+                audit::append(
+                    &mut tx,
+                    &state.keys,
+                    &me.actor(&client),
+                    Event::ok(PLATFORM, "auth.identity_linked")
+                        .target("user", &me.id)
+                        .detail(json!({"provider": id, "from": "account page"})),
+                )
+                .await?;
+            }
+        }
+        tx.commit().await?;
+        let jar = jar.add(auth::removal(&state, oidc_cookie_name(&state)));
+        return Ok((jar, Redirect::to("/account")).into_response());
+    }
+    if linked.is_none() && auth::bootstrap_pending(&state.db.r).await? {
+        tx.rollback().await?;
+        return Ok(fail("The first sign-in to a new PublicServe has to use an email link."));
+    }
     let user = match linked {
         Some(uid) => {
             sqlx::query_as::<_, auth::UserRow>("SELECT id, email, status, is_platform_admin FROM users WHERE id = ?")
@@ -489,14 +567,42 @@ pub async fn oidc_callback(
             // email the provider vouches for (or one from a directory the operator
             // trusts). Then remember the provider's own id for this account.
             let email = claims.email.clone().filter(|_| claims.email_verified || p.trust_email);
-            let Some(email) = email.and_then(|e| auth::normalise_email(&e)) else {
+            let Some(email) = email.and_then(|e| auth::normalise_email(&e)).filter(|e| p.may_vouch_for(e)) else {
                 tx.rollback().await?;
                 return Ok(fail(&format!(
-                    "{} didn't confirm an email address for your account, so it can't be matched to PublicServe.",
+                    "{} didn't confirm an email address PublicServe accepts from it, so it can't be matched to an account.",
                     p.label
                 )));
             };
             let found = resolve_user(&mut tx, &state, &client, &email).await?;
+            // Accounts that matter most aren't linked on the provider's word alone:
+            // platform admins, and anyone with their own authenticator. They link
+            // from their account page after signing in the usual way.
+            if let Some(u) = &found {
+                let protected: bool = sqlx::query_scalar(
+                    "SELECT is_platform_admin = 1 OR EXISTS (SELECT 1 FROM user_totp WHERE user_id = ?1 AND enabled_at IS NOT NULL) \
+                     FROM users WHERE id = ?1",
+                )
+                .bind(&u.id)
+                .fetch_one(&mut *tx)
+                .await?;
+                if protected {
+                    audit::append(
+                        &mut tx,
+                        &state.keys,
+                        &anon(&client, Some(&email)),
+                        Event::denied(PLATFORM, "auth.login")
+                            .target("user", &u.id)
+                            .detail(json!({"reason": "link_needs_account_page", "provider": id})),
+                    )
+                    .await?;
+                    tx.commit().await?;
+                    return Ok(fail(&format!(
+                        "To use {} with this account, sign in with an email link first, then link it from your account page.",
+                        p.label
+                    )));
+                }
+            }
             if let Some(u) = &found {
                 sqlx::query(
                     "INSERT INTO user_identities (issuer, subject, user_id, provider, created_at) VALUES (?,?,?,?,?)",
@@ -543,9 +649,22 @@ pub async fn oidc_callback(
         .bind(&claims.subject)
         .execute(&mut *tx)
         .await?;
-    let cookie =
-        finish_login(&mut tx, &state, &client, &user, &format!("oidc:{id}"), p.satisfies_mfa, json!({"provider": id}))
+    // A provider's own second factor stands in only for people without one here.
+    let own_factor: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM user_totp WHERE user_id = ? AND enabled_at IS NOT NULL)")
+            .bind(&user.id)
+            .fetch_one(&mut *tx)
             .await?;
+    let cookie = finish_login(
+        &mut tx,
+        &state,
+        &client,
+        &user,
+        &format!("oidc:{id}"),
+        p.satisfies_mfa && !own_factor,
+        json!({"provider": id}),
+    )
+    .await?;
     tx.commit().await?;
     let jar = jar.add(cookie).add(auth::removal(&state, oidc_cookie_name(&state)));
     Ok((jar, Redirect::to("/")).into_response())

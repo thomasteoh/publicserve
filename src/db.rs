@@ -25,6 +25,9 @@ pub async fn open(data_dir: &Path) -> anyhow::Result<Db> {
         .journal_mode(SqliteJournalMode::Wal)
         .synchronous(SqliteSynchronous::Normal)
         .foreign_keys(true)
+        // Deleted rows are overwritten rather than left in free pages, so an
+        // erased person's details or a deleted org's key don't linger in the file.
+        .pragma("secure_delete", "ON")
         .busy_timeout(Duration::from_secs(10));
 
     let w = SqlitePoolOptions::new().max_connections(1).connect_with(opts.clone()).await?;

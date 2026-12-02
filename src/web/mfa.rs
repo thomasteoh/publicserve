@@ -137,16 +137,7 @@ async fn accept(
     recovery: &str,
 ) -> AppResult<Option<&'static str>> {
     if !recovery.trim().is_empty() {
-        let used = sqlx::query(
-            "UPDATE recovery_codes SET used_at = ? WHERE user_id = ? AND code_hash = ? AND used_at IS NULL",
-        )
-        .bind(now())
-        .bind(user_id)
-        .bind(sha256(mfa::normalise_recovery(recovery).as_bytes()))
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-        return Ok((used == 1).then_some("recovery_code"));
+        return Ok(burn_recovery(&mut *tx, state, user_id, recovery).await?.then_some("recovery_code"));
     }
     // Only a confirmed authenticator counts. A secret still being set up
     // proves nothing until confirm_enrolment accepts it.
@@ -219,17 +210,54 @@ async fn check(
 }
 
 /// Shows a new set of recovery codes, storing only their hashes.
-async fn issue_codes(tx: &mut SqliteConnection, user_id: &str) -> sqlx::Result<Vec<String>> {
+async fn issue_codes(tx: &mut SqliteConnection, state: &AppState, user_id: &str) -> sqlx::Result<Vec<String>> {
     sqlx::query("DELETE FROM recovery_codes WHERE user_id = ?").bind(user_id).execute(&mut *tx).await?;
     let codes = mfa::new_recovery_codes();
+    let version = state.keys.version;
     for c in &codes {
-        sqlx::query("INSERT INTO recovery_codes (user_id, code_hash) VALUES (?, ?)")
+        let mac = state.keys.recovery_mac_for(version, user_id, &mfa::normalise_recovery(c)).expect("current version");
+        sqlx::query("INSERT INTO recovery_codes (user_id, code_hash, key_version) VALUES (?, ?, ?)")
             .bind(user_id)
-            .bind(sha256(mfa::normalise_recovery(c).as_bytes()))
+            .bind(mac)
+            .bind(version)
             .execute(&mut *tx)
             .await?;
     }
     Ok(codes)
+}
+
+/// Burns a recovery code if it's one of the user's unused ones.
+async fn burn_recovery(tx: &mut SqliteConnection, state: &AppState, user_id: &str, code: &str) -> sqlx::Result<bool> {
+    let code = mfa::normalise_recovery(code);
+    let versions: Vec<Option<i64>> =
+        sqlx::query_scalar("SELECT DISTINCT key_version FROM recovery_codes WHERE user_id = ? AND used_at IS NULL")
+            .bind(user_id)
+            .fetch_all(&mut *tx)
+            .await?;
+    for v in versions {
+        let hash = match v {
+            Some(v) => match state.keys.recovery_mac_for(v, user_id, &code) {
+                Some(h) => h,
+                None => continue,
+            },
+            // Codes issued before keyed hashing.
+            None => sha256(code.as_bytes()),
+        };
+        let used = sqlx::query(
+            "UPDATE recovery_codes SET used_at = ? WHERE user_id = ? AND code_hash = ? AND key_version IS ? AND used_at IS NULL",
+        )
+        .bind(now())
+        .bind(user_id)
+        .bind(hash)
+        .bind(v)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if used == 1 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn codes_page(user: &CurrentUser, codes: &[String], heading: &str) -> Markup {
@@ -286,7 +314,7 @@ async fn confirm_enrolment(
         .bind(&user.session_id)
         .execute(&mut *tx)
         .await?;
-    let codes = issue_codes(&mut tx, &user.id).await?;
+    let codes = issue_codes(&mut tx, &state, &user.id).await?;
     audit::append(
         &mut tx,
         &state.keys,
@@ -352,7 +380,7 @@ async fn new_codes(
     if accept(&mut tx, &state, &user.id, &f.code, "").await?.is_none() {
         return Err(bad("Enter a current code to get new recovery codes."));
     }
-    let codes = issue_codes(&mut tx, &user.id).await?;
+    let codes = issue_codes(&mut tx, &state, &user.id).await?;
     audit::append(
         &mut tx,
         &state.keys,

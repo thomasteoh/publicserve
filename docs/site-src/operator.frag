@@ -32,6 +32,7 @@
   <tr><td><code>PUBLICSERVE_TRUSTED_PROXIES</code></td><td>no</td><td>Comma-separated CIDRs whose <code>X-Forwarded-For</code> is believed. Without it, the audit log records the proxy's address</td></tr>
   <tr><td><code>PUBLICSERVE_AUDIT_IP</code></td><td>no</td><td><code>full</code> (default), <code>truncated</code> to /24 and /48, or <code>none</code></td></tr>
   <tr><td><code>PUBLICSERVE_CONTENT_ALLOWED_HOSTS</code></td><td>no</td><td>https origins every organisation's reports may load from. Org admins can add their own</td></tr>
+  <tr><td><code>PUBLICSERVE_PLATFORM_AUDIT_RETENTION_DAYS</code></td><td>no</td><td>Days of platform audit history (sign-ins, admin changes) to keep. Default 730, at least 90, 0 keeps everything</td></tr>
   <tr><td><code>PUBLICSERVE_CONTENT_URL</code></td><td>no</td><td>A second origin that serves only report content. See below</td></tr>
   <tr><td><code>PUBLICSERVE_STORE</code></td><td>no</td><td>Where report files live: <code>s3://bucket/prefix</code> or <code>az://container/prefix</code>. Default is <code>content/</code> on the data volume</td></tr>
   <tr><td><code>PUBLICSERVE_SOURCE_ENDPOINTS</code></td><td>no</td><td>Extra S3 or Azure endpoints that sources may connect to, such as a MinIO server or a sovereign cloud. Without it, sources can only reach the public AWS and Azure endpoints</td></tr>
@@ -125,6 +126,7 @@ PUBLICSERVE_OIDC_ENTRA_ISSUER=https://login.microsoftonline.com/&lt;tenant-id&gt
 PUBLICSERVE_OIDC_ENTRA_CLIENT_ID=...
 PUBLICSERVE_OIDC_ENTRA_CLIENT_SECRET_FILE=/run/secrets/entra_secret
 PUBLICSERVE_OIDC_ENTRA_TRUST_EMAIL=true
+PUBLICSERVE_OIDC_ENTRA_ALLOWED_DOMAINS=example.com,example.org
 PUBLICSERVE_OIDC_ENTRA_SATISFIES_MFA=true
 
 PUBLICSERVE_OIDC_GOOGLE_LABEL=Google
@@ -132,9 +134,11 @@ PUBLICSERVE_OIDC_GOOGLE_ISSUER=https://accounts.google.com
 PUBLICSERVE_OIDC_GOOGLE_CLIENT_ID=...
 PUBLICSERVE_OIDC_GOOGLE_CLIENT_SECRET_FILE=/run/secrets/google_secret</pre>
 <p>The first time someone signs in through a provider, PublicServe matches them to their account by email, but only if the provider says the email is verified. After that it recognises them by the provider's own id for them, so a later email change at the provider doesn't matter.</p>
+<p>Platform admins, and anyone who has set up an authenticator app, aren't matched by email. They sign in with an email link once and choose <strong>Link</strong> under <strong>Sign-in providers</strong> on their account page. Whoever administers a provider's directory can put any address on an account there, so the accounts that matter most don't take its word for it. The very first sign-in to a new instance also has to use an email link.</p>
 <ul>
-  <li><code>_TRUST_EMAIL</code> accepts the email without the provider's verified flag. Microsoft Entra doesn't send that flag, so set it for Entra, and only for a single tenant you control. PublicServe refuses <code>common</code> and <code>organizations</code> issuers.</li>
-  <li><code>_SATISFIES_MFA</code> treats a sign-in through that provider as having passed two-step sign-in. Set it only if the provider enforces its own second factor, for example through Entra Conditional Access.</li>
+  <li><code>_ALLOWED_DOMAINS</code> lists the email domains the provider may vouch for. Addresses in other domains aren't matched.</li>
+  <li><code>_TRUST_EMAIL</code> accepts the email without the provider's verified flag. Microsoft Entra doesn't send that flag, so set it for Entra, and only for a single tenant you control. It requires <code>_ALLOWED_DOMAINS</code> with the domains that tenant owns. PublicServe refuses <code>common</code> and <code>organizations</code> issuers.</li>
+  <li><code>_SATISFIES_MFA</code> treats a sign-in through that provider as having passed two-step sign-in, for people who haven't set up an authenticator app in PublicServe. Set it only if the provider enforces its own second factor, for example through Entra Conditional Access.</li>
 </ul>
 
 <h2>Rotating the master key</h2>

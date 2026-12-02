@@ -230,6 +230,7 @@ fn provider(issuer: &str, id: &str, trust_email: bool, satisfies_mfa: bool) -> p
         client_secret: "s3cret".into(),
         trust_email,
         satisfies_mfa,
+        allowed_domains: if trust_email { vec!["acme.test".into()] } else { Vec::new() },
     }
 }
 
@@ -337,4 +338,84 @@ async fn trusted_providers_can_satisfy_the_second_step() {
     .await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text());
     assert_eq!(t.get(&mut ada2, "/o/acme").await.status, StatusCode::OK, "no second step: the provider did it");
+}
+
+// --- Provider linking and recovery codes (December 2026 review) ---------------------------
+
+#[tokio::test]
+async fn providers_cant_claim_protected_accounts_or_foreign_domains() {
+    let (issuer, fake) = fake_provider().await;
+    let iss = issuer.clone();
+    let t = TestApp::with_config(move |c| c.oidc = vec![provider(&iss, "idpd", true, true)]).await;
+    let _ = org_with_members(&t).await;
+
+    // A trusted directory may only vouch for its own domains.
+    let (r, _) = oidc_sign_in(&t, &fake, "idpd", "sub-root", BOOTSTRAP, |_| {}).await;
+    assert!(r.text().contains("accepts from it"), "{}", r.text());
+
+    // Bob has his own authenticator: the provider can't link to him on its say-so.
+    let mut bob = t.login("bob@acme.test").await;
+    let secret = secret_from(&t.get(&mut bob, "/account/mfa").await.text());
+    let csrf = t.csrf(&mut bob).await;
+    t.post(&mut bob, "/auth/mfa/enroll", &[("_csrf", &csrf), ("code", &code(&secret, 0))]).await;
+    let (r, _) = oidc_sign_in(&t, &fake, "idpd", "sub-bob", "bob@acme.test", |_| {}).await;
+    assert!(r.text().contains("link it from your account page"), "{}", r.text());
+    let links: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM user_identities").fetch_one(&t.state.db.r).await.unwrap();
+    assert_eq!(links, 0);
+
+    // Linking from his account page works, and then the provider's MFA doesn't
+    // stand in for his own authenticator.
+    let csrf = t.csrf(&mut bob).await;
+    let r = t.post(&mut bob, "/account/link/idpd", &[("_csrf", &csrf)]).await;
+    let auth: url::Url = r.location().expect("to the provider").parse().unwrap();
+    let q: std::collections::HashMap<String, String> = auth.query_pairs().into_owned().collect();
+    {
+        let mut f = fake.lock().unwrap();
+        f.challenge = q["code_challenge"].clone();
+        let now = publicserve::db::now();
+        f.claims = json!({
+            "iss": auth.origin().ascii_serialization(), "aud": "publicserve", "sub": "sub-bob",
+            "email": "bob@acme.test", "email_verified": true, "nonce": q["nonce"], "iat": now, "exp": now + 300,
+        });
+    }
+    let r = t.get(&mut bob, &format!("/auth/oidc/idpd/callback?code=good-code&state={}", q["state"])).await;
+    assert_eq!(r.location(), Some("/account"), "{}", r.text());
+    let (r, mut later) = oidc_sign_in(&t, &fake, "idpd", "sub-bob", "bob@acme.test", |_| {}).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    assert_eq!(t.get(&mut later, "/o/acme").await.location(), Some("/auth/mfa"), "his own second step still applies");
+}
+
+#[test]
+fn look_alike_unicode_emails_are_refused() {
+    assert_eq!(publicserve::auth::normalise_email("\u{212A}ate@acme.test"), None);
+    assert_eq!(publicserve::auth::normalise_email(" Kate@Acme.Test ").as_deref(), Some("kate@acme.test"));
+}
+
+#[tokio::test]
+async fn recovery_codes_are_long_and_keyed() {
+    let t = TestApp::new().await;
+    let _ = org_with_members(&t).await;
+    let mut bob = t.login("bob@acme.test").await;
+    let secret = secret_from(&t.get(&mut bob, "/account/mfa").await.text());
+    let csrf = t.csrf(&mut bob).await;
+    let r = t.post(&mut bob, "/auth/mfa/enroll", &[("_csrf", &csrf), ("code", &code(&secret, 0))]).await;
+    let start = r.text().find("<pre>").unwrap() + 5;
+    let codes: Vec<String> = r.text()[start..].split("</pre>").next().unwrap().lines().map(str::to_string).collect();
+    assert!(codes.iter().all(|c| c.len() == 14), "{codes:?}");
+    let plain = publicserve::crypto::sha256(publicserve::mfa::normalise_recovery(&codes[0]).as_bytes());
+    let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM recovery_codes WHERE code_hash = ?")
+        .bind(plain)
+        .fetch_one(&t.state.db.r)
+        .await
+        .unwrap();
+    assert_eq!(stored, 0, "not a plain hash anyone with the database could search");
+
+    // Codes survive a key rotation.
+    publicserve::rotate::rotate(&t.state.db, &[42u8; 32], &[43u8; 32], true).await.unwrap();
+    let t = t.restart(|c| c.master_key = [43u8; 32]).await;
+    let mut again = t.login("bob@acme.test").await;
+    let page = t.get(&mut again, "/auth/mfa").await.text();
+    let csrf = extract_after(&page, r#"name="_csrf" value=""#).unwrap();
+    let r = t.post(&mut again, "/auth/mfa", &[("_csrf", &csrf), ("recovery", &codes[1])]).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
 }

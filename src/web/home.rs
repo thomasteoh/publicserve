@@ -95,6 +95,10 @@ pub async fn account(State(state): State<AppState>, user: CurrentUser) -> AppRes
     .bind(now())
     .fetch_all(&state.db.r)
     .await?;
+    let linked: Vec<String> = sqlx::query_scalar("SELECT provider FROM user_identities WHERE user_id = ?")
+        .bind(&user.id)
+        .fetch_all(&state.db.r)
+        .await?;
 
     Ok(ui::page(
         "Account",
@@ -110,6 +114,27 @@ pub async fn account(State(state): State<AppState>, user: CurrentUser) -> AppRes
                 }
             }
             (mfa_section)
+            @if !state.cfg.oidc.is_empty() {
+                h2 { "Sign-in providers" }
+                div.card {
+                    p.muted { "Link a provider to sign in with it. Once linked, it reaches this account whatever email it reports." }
+                    @for p in state.cfg.oidc.iter() {
+                        @if linked.contains(&p.id) {
+                            form.inline method="post" action={ "/account/identities/" (p.id) "/unlink" } {
+                                (ui::csrf(&user))
+                                span { (p.label) " " span.badge.ok { "linked" } }
+                                button.secondary type="submit" { "Unlink" }
+                            }
+                        } @else {
+                            form.inline method="post" action={ "/account/link/" (p.id) } {
+                                (ui::csrf(&user))
+                                span { (p.label) }
+                                button.secondary type="submit" { "Link" }
+                            }
+                        }
+                    }
+                }
+            }
             h2 { "Your data" }
             div.card {
                 p { a href="/account/export.json" { "Download everything PublicServe holds about you" } " as JSON: your account, memberships, shares, sessions and the activity recorded against you." }
@@ -246,6 +271,36 @@ pub struct DeleteForm {
     #[serde(rename = "_csrf")]
     csrf: String,
     confirm: String,
+}
+
+pub async fn unlink_identity(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    client: Client,
+    Path(provider): Path<String>,
+    Form(f): Form<crate::web::CsrfForm>,
+) -> AppResult<Response> {
+    user.check_csrf(&f.csrf)?;
+    let mut tx = state.db.w.begin().await?;
+    let n = sqlx::query("DELETE FROM user_identities WHERE user_id = ? AND provider = ?")
+        .bind(&user.id)
+        .bind(&provider)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    if n > 0 {
+        crate::audit::append(
+            &mut tx,
+            &state.keys,
+            &user.actor(&client),
+            crate::audit::Event::ok(crate::audit::PLATFORM, "auth.identity_unlinked")
+                .target("user", &user.id)
+                .detail(serde_json::json!({"provider": provider})),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(axum::response::Redirect::to("/account").into_response())
 }
 
 pub async fn delete_account(

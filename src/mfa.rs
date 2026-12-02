@@ -3,7 +3,7 @@
 use hmac::{Hmac, Mac};
 use sha1::Sha1;
 
-use crate::crypto::{random_alnum, random_bytes};
+use crate::crypto::random_bytes;
 
 pub const STEP_SECS: u64 = 30;
 pub const RECOVERY_CODES: usize = 10;
@@ -60,13 +60,14 @@ pub fn qr_svg(data: &str) -> String {
     }
 }
 
-/// Ten one-time recovery codes like `k7mq-3xd9`, without easily confused characters.
+/// Ten one-time recovery codes like `k7mq-3xd9-p2wa`: twelve characters from
+/// 32 that are hard to confuse, about 60 bits each.
 pub fn new_recovery_codes() -> Vec<String> {
+    const ALPHABET: &[u8] = b"abcdefghijkmnpqrstuvwxyz23456789";
     (0..RECOVERY_CODES)
         .map(|_| {
-            let raw: String = random_alnum(16).chars().filter(|c| !"01lo".contains(*c)).take(8).collect();
-            let raw = if raw.len() < 8 { format!("{raw}{}", &random_alnum(8)[..8 - raw.len()]) } else { raw };
-            format!("{}-{}", &raw[..4], &raw[4..])
+            let raw: String = random_bytes::<12>().iter().map(|b| ALPHABET[(*b as usize) % 32] as char).collect();
+            format!("{}-{}-{}", &raw[..4], &raw[4..8], &raw[8..])
         })
         .collect()
 }
@@ -108,7 +109,7 @@ mod tests {
     fn recovery_codes_look_right() {
         let codes = new_recovery_codes();
         assert_eq!(codes.len(), 10);
-        assert!(codes.iter().all(|c| c.len() == 9 && c.as_bytes()[4] == b'-'));
+        assert!(codes.iter().all(|c| c.len() == 14 && c.as_bytes()[4] == b'-' && c.as_bytes()[9] == b'-'));
         assert_eq!(normalise_recovery(" K7MQ-3XD9 "), "k7mq3xd9");
     }
 }

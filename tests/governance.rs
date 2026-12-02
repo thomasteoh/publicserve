@@ -513,3 +513,45 @@ async fn digest_fingerprints_can_be_checked_later() {
     let page = t.get(&mut root, &format!("/admin/audit?check_seq=1&check_fp={fp}")).await.text();
     assert!(page.contains("doesn't match"));
 }
+
+#[tokio::test]
+async fn the_platform_chain_has_retention_too() {
+    let t = TestApp::new().await;
+    let _ = setup(&t).await;
+    sqlx::query("DROP TRIGGER audit_no_update").execute(&t.state.db.w).await.unwrap();
+    sqlx::query("UPDATE audit_events SET ts_ms = ts_ms - 800 * 86400000 WHERE seq IN (SELECT seq FROM audit_events WHERE chain = 'platform' ORDER BY seq LIMIT 2)")
+        .execute(&t.state.db.w)
+        .await
+        .unwrap();
+    sqlx::query("CREATE TRIGGER audit_no_update BEFORE UPDATE ON audit_events BEGIN SELECT RAISE(ABORT, 'audit log is append-only'); END")
+        .execute(&t.state.db.w)
+        .await
+        .unwrap();
+    publicserve::jobs::run(&t.state, "retention").await.unwrap();
+    let checkpoint: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_events WHERE chain = 'platform' AND action = 'audit.checkpoint'",
+    )
+    .fetch_one(&t.state.db.r)
+    .await
+    .unwrap();
+    assert_eq!(checkpoint, 1);
+    verify_all(&t).await;
+}
+
+#[tokio::test]
+async fn exports_cover_factors_providers_links_and_tokens() {
+    let t = TestApp::new().await;
+    let (_root, mut ada, _, _) = setup(&t).await;
+    let _tok = token(&t, &mut ada).await;
+    let r = t.get(&mut ada, "/account/export.json").await;
+    let data: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+    for key in ["sign_in_providers", "authenticator_app", "share_links_created", "api_tokens_created", "update_emails"]
+    {
+        assert!(data.get(key).is_some(), "{key} missing");
+    }
+    assert_eq!(data["api_tokens_created"][0]["name"], "ci");
+    assert!(
+        data["activity"].as_array().unwrap().iter().any(|e| e["by_you"] == false),
+        "events about you, not only by you"
+    );
+}

@@ -78,6 +78,7 @@ pub fn test_config(dir: &std::path::Path) -> Config {
         trusted_proxies: vec![],
         audit_ip: AuditIp::Full,
         content_allowed_hosts: vec![],
+        platform_audit_retention_days: 730,
         content_origin: None,
         store_url: None,
         source_endpoints: vec![],

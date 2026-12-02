@@ -46,11 +46,14 @@ async fn guarded_delete(conn: &mut SqliteConnection, chain: &str, through_seq: O
 /// appends a signed `audit.checkpoint` recording the MAC of the last removed
 /// event, so the shortened chain still verifies from that point.
 pub async fn purge_audit(state: &AppState) -> anyhow::Result<u64> {
-    let orgs: Vec<(String, i64)> = sqlx::query_as(
+    let mut orgs: Vec<(String, i64)> = sqlx::query_as(
         "SELECT o.id, COALESCE(s.audit_retention_days, 730) FROM orgs o LEFT JOIN org_settings s ON s.org_id = o.id",
     )
     .fetch_all(&state.db.r)
     .await?;
+    // The platform chain holds sign-ins and admin actions with email addresses,
+    // so it has a retention period too, set by the operator.
+    orgs.push((PLATFORM.to_string(), state.cfg.platform_audit_retention_days));
     let mut total = 0;
     for (org_id, days) in orgs {
         if days == 0 {
@@ -269,6 +272,10 @@ pub async fn delete_due_orgs(state: &AppState) -> anyhow::Result<u64> {
         tx.commit().await?;
         deleted += 1;
     }
+    if deleted > 0 {
+        // Overwritten pages (secure_delete) only leave the WAL at a checkpoint.
+        sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)").execute(&state.db.w).await?;
+    }
     Ok(deleted)
 }
 
@@ -337,10 +344,37 @@ pub async fn export_user(state: &AppState, user_id: &str) -> anyhow::Result<Valu
     .bind(user_id)
     .fetch_all(pool)
     .await?;
-    let events: Vec<audit::Row> = sqlx::query_as("SELECT * FROM audit_events WHERE actor_id = ? ORDER BY seq")
+    let events: Vec<audit::Row> =
+        sqlx::query_as("SELECT * FROM audit_events WHERE actor_id = ?1 OR target_id = ?1 ORDER BY seq")
+            .bind(user_id)
+            .fetch_all(pool)
+            .await?;
+    let identities: Vec<(String, i64, Option<i64>)> =
+        sqlx::query_as("SELECT provider, created_at, last_used_at FROM user_identities WHERE user_id = ?")
+            .bind(user_id)
+            .fetch_all(pool)
+            .await?;
+    let mfa: Option<Option<i64>> = sqlx::query_scalar("SELECT enabled_at FROM user_totp WHERE user_id = ?")
         .bind(user_id)
-        .fetch_all(pool)
+        .fetch_optional(pool)
         .await?;
+    let links: Vec<(String, String, i64, i64, Option<i64>)> = sqlx::query_as(
+        "SELECT r.title, l.label, l.created_at, l.expires_at, l.revoked_at FROM share_links l \
+         JOIN reports r ON r.id = l.report_id WHERE l.created_by = ?",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?;
+    let tokens: Vec<(String, String, i64, i64, Option<i64>)> =
+        sqlx::query_as("SELECT name, scope, created_at, expires_at, revoked_at FROM api_tokens WHERE created_by = ?")
+            .bind(user_id)
+            .fetch_all(pool)
+            .await?;
+    let mail: Vec<(String, i64, Option<i64>)> =
+        sqlx::query_as("SELECT version_id, created_at, sent_at FROM mail_queue WHERE user_id = ?")
+            .bind(user_id)
+            .fetch_all(pool)
+            .await?;
     Ok(json!({
         "exported_at": now(),
         "account": {
@@ -352,9 +386,14 @@ pub async fn export_user(state: &AppState, user_id: &str) -> anyhow::Result<Valu
         "shared_reports": grants.iter().map(|(t, c, e)| json!({"report": t, "shared_at": c, "expires_at": e})).collect::<Vec<_>>(),
         "following": subs.iter().map(|(t, id, c)| json!({"type": t, "id": id, "since": c})).collect::<Vec<_>>(),
         "sessions": sessions.iter().map(|(c, l, ip, ua)| json!({"started": c, "last_seen": l, "ip": ip, "browser": ua})).collect::<Vec<_>>(),
+        "sign_in_providers": identities.iter().map(|(p, c, u)| json!({"provider": p, "linked_at": c, "last_used": u})).collect::<Vec<_>>(),
+        "authenticator_app": mfa.map(|enabled| json!({"enabled_at": enabled})),
+        "share_links_created": links.iter().map(|(t, l, c, e, r)| json!({"report": t, "label": l, "created_at": c, "expires_at": e, "revoked_at": r})).collect::<Vec<_>>(),
+        "api_tokens_created": tokens.iter().map(|(n, s, c, e, r)| json!({"name": n, "scope": s, "created_at": c, "expires_at": e, "revoked_at": r})).collect::<Vec<_>>(),
+        "update_emails": mail.iter().map(|(v, c, s)| json!({"version": v, "queued_at": c, "sent_at": s})).collect::<Vec<_>>(),
         "activity": events.iter().map(|e| json!({
-            "time_ms": e.ts_ms, "action": e.action, "outcome": e.outcome,
-            "target_type": e.target_type, "target_id": e.target_id, "ip": e.ip,
+            "time_ms": e.ts_ms, "action": e.action, "outcome": e.outcome, "by_you": e.actor_id.as_deref() == Some(user_id),
+            "target_type": e.target_type, "target_id": e.target_id, "ip": e.ip, "detail": e.detail,
         })).collect::<Vec<_>>(),
     }))
 }
@@ -428,6 +467,11 @@ pub async fn erase_user(state: &AppState, actor: &Actor, user_id: &str) -> anyho
         sqlx::query(sql).bind(user_id).execute(&mut *tx).await?;
     }
     sqlx::query("DELETE FROM login_tokens WHERE email = ?").bind(&email).execute(&mut *tx).await?;
+    // Their name and note on update emails still waiting to go to other people.
+    sqlx::query("UPDATE mail_queue SET sender_label = NULL, message = NULL WHERE instr(sender_label, ?) > 0")
+        .bind(&email)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query(
         "UPDATE users SET email = 'erased-' || lower(id) || '@erased.invalid', display_name = NULL, \
          status = 'disabled', is_platform_admin = 0 WHERE id = ?",

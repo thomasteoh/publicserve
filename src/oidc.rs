@@ -27,8 +27,19 @@ pub struct Provider {
     /// directory the operator controls, such as a single Entra tenant.
     pub trust_email: bool,
     /// Treat a sign-in here as having passed a second factor, because the
-    /// provider enforces one.
+    /// provider enforces one. Only for people with no authenticator of their own.
     pub satisfies_mfa: bool,
+    /// Email domains this provider may vouch for. Required with `trust_email`.
+    /// Empty means any domain, for providers that verify ownership themselves.
+    pub allowed_domains: Vec<String>,
+}
+
+impl Provider {
+    /// Whether this provider may vouch for `email` (already normalised).
+    pub fn may_vouch_for(&self, email: &str) -> bool {
+        let domain = email.rsplit_once('@').map(|(_, d)| d).unwrap_or("");
+        self.allowed_domains.is_empty() || self.allowed_domains.iter().any(|d| d == domain)
+    }
 }
 
 /// Reads `PUBLICSERVE_OIDC=entra,google` and `PUBLICSERVE_OIDC_<ID>_*` settings.
@@ -51,14 +62,27 @@ pub fn providers_from_env(dev: bool) -> anyhow::Result<Vec<Provider>> {
         if issuer.contains("/common/") || issuer.ends_with("/common/v2.0") || issuer.contains("/organizations/") {
             bail!("{} must name one Entra tenant, not common or organizations", key("ISSUER"));
         }
+        let allowed_domains: Vec<String> = var(&key("ALLOWED_DOMAINS"))?
+            .unwrap_or_default()
+            .split([',', ' '])
+            .map(|d| d.trim().trim_start_matches('@').to_ascii_lowercase())
+            .filter(|d| !d.is_empty())
+            .collect();
+        let trust_email = flag("TRUST_EMAIL")?;
+        if trust_email && allowed_domains.is_empty() {
+            // Trusting a directory's email claims without a domain limit lets
+            // whoever runs that directory claim any address, including yours.
+            bail!("{} needs {} listing the domains that directory owns", key("TRUST_EMAIL"), key("ALLOWED_DOMAINS"));
+        }
         out.push(Provider {
             id: id.to_string(),
             label: var(&key("LABEL"))?.unwrap_or_else(|| id.to_string()),
             issuer,
             client_id: need("CLIENT_ID")?,
             client_secret: need("CLIENT_SECRET")?,
-            trust_email: flag("TRUST_EMAIL")?,
+            trust_email,
             satisfies_mfa: flag("SATISFIES_MFA")?,
+            allowed_domains,
         });
     }
     Ok(out)

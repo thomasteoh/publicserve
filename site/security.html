@@ -112,12 +112,13 @@
     <ul>
       <li><strong>Audit retention</strong> is set per organisation: at least 90 days, two years by default, or forever. Old events can only be removed by the retention job, which first appends a signed checkpoint naming the last event it removes, so the remaining log still verifies. Keeping less history is recorded as a high-severity change.</li>
       <li><strong>Key rotation</strong> replaces the master key in one transaction. Organisation keys are rewrapped, and earlier versions' signing keys are kept in the database under the new key, so tokens, links and the full audit history keep verifying. If the old key may have been exposed, <code>rotate-keys --revoke-old</code> also stops every token and link made under it. The instance records a fingerprint of its master key, so the server won't start with the wrong one and rotation won't accept a wrong previous key.</li>
-      <li><strong>Deleting an organisation</strong> waits 14 days, during which its admins are warned and can export the audit log. Then its reports, encryption key and audit log are removed. With the key gone, backups of its files can't be decrypted.</li>
+      <li><strong>Deleting an organisation</strong> waits 14 days, during which its admins are warned and can export the audit log. Then its reports, encryption key and audit log are removed, and the database overwrites the deleted rows rather than leaving them in free space. Backups of its files become undecryptable once the database backups taken before the deletion have expired, because those still hold the key. Keep database backups for less time than file backups if that matters to you.</li>
       <li><strong>Erasing a person</strong> removes their email, name, memberships, shares and sessions. Records of their past actions stay until retention removes them, which both the Australian Privacy Principles and the GDPR allow for records kept to show what happened.</li>
     </ul>
 
     <h2>Personal data held</h2>
-    <p>Email address, an optional display name, session metadata, and audit metadata including IP address and user agent. IP recording can be set to full, truncated to /24 and /48, or off. PublicServe makes no outbound calls except to the SMTP server you configure: no telemetry, no update checks, and no fonts or scripts from CDNs. This website follows the same rule.</p>
+    <p>Email address, an optional display name, session metadata, and audit metadata including IP address and user agent. IP recording can be set to full, truncated to /24 and /48, or off. Platform audit history, which holds sign-ins, has its own retention period. Recovery codes are stored as keyed hashes. Erasing a person removes their email, name, memberships, shares, sessions, authenticator, recovery codes and provider links, and each organisation they belonged to records it.</p>
+    <p>PublicServe only connects out to what you configure: your mail server, sign-in providers, an S3 or Azure store if you use one, and the buckets of any sources. No telemetry, no update checks, and no fonts or scripts from CDNs. This website follows the same rule.</p>
 
     <h2>What it doesn't protect against</h2>
     <ul>
