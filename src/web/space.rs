@@ -309,7 +309,7 @@ async fn upload_version(
     let p = publish::publish(
         state,
         &user.actor(client),
-        Target { org_id: &s.org.id, space_id: &s.id, slug, title: None },
+        Target { org_id: &s.org.id, space_id: &s.id, slug, title: None, new_only: false },
         Upload { file, kind, filename, entrypoint: (!entry.is_empty()).then_some(entry), promote, notify },
     )
     .await?;
@@ -356,7 +356,7 @@ async fn upload_new(
     let p = publish::publish(
         state,
         &user.actor(client),
-        Target { org_id: &s.org.id, space_id: &s.id, slug: &slug, title: Some(&title) },
+        Target { org_id: &s.org.id, space_id: &s.id, slug: &slug, title: Some(&title), new_only: true },
         Upload { file, kind, filename, entrypoint: (!entry.is_empty()).then_some(entry), promote: true, notify },
     )
     .await?;
@@ -414,12 +414,26 @@ async fn view(
         .fetch_optional(&state.db.r)
         .await?;
         let slug = renamed.ok_or(AppError::NotFound)?;
-        let suffix = q.v.as_deref().map(|v| format!("?v={v}")).unwrap_or_default();
+        let suffix =
+            q.v.as_deref()
+                .map(|v| format!("?v={}", url::form_urlencoded::byte_serialize(v.as_bytes()).collect::<String>()))
+                .unwrap_or_default();
         return Ok(Redirect::permanent(&format!("{}/r/{slug}{suffix}", s.base())).into_response());
     };
-    let versions: Vec<(String, i64, String, i64, i64, String, String, Option<i64>)> = sqlx::query_as(
+    #[derive(sqlx::FromRow)]
+    struct VersionRow {
+        id: String,
+        created_at: i64,
+        entrypoint: String,
+        file_count: i64,
+        total_bytes: i64,
+        warnings: String,
+        author: String,
+        withdrawn_at: Option<i64>,
+    }
+    let versions: Vec<VersionRow> = sqlx::query_as(
         "SELECT v.id, v.created_at, v.entrypoint, v.file_count, v.total_bytes, v.warnings, \
-           COALESCE(u.display_name, u.email, v.created_by), v.withdrawn_at \
+           COALESCE(u.display_name, u.email, v.created_by) AS author, v.withdrawn_at \
          FROM versions v LEFT JOIN users u ON u.id = v.created_by \
          WHERE v.report_id = ? AND v.status = 'committed' ORDER BY v.created_at DESC, v.id DESC",
     )
@@ -442,14 +456,14 @@ async fn view(
     let share_panel =
         crate::web::share::panel(&state, &user, &s, &report_id, &format!("{}/r/{}", s.base(), report)).await?;
     let shown = match q.v.as_deref() {
-        Some(v) => Some(versions.iter().find(|x| x.0 == v && x.7.is_none()).ok_or(AppError::NotFound)?),
-        None => current.as_deref().and_then(|c| versions.iter().find(|x| x.0 == c)),
+        Some(v) => Some(versions.iter().find(|x| x.id == v && x.withdrawn_at.is_none()).ok_or(AppError::NotFound)?),
+        None => current.as_deref().and_then(|c| versions.iter().find(|x| x.id == c)),
     };
     let base = format!("{}/r/{}", s.base(), report);
     let popups = crate::web::org::content_policy(&state.db.r, &s.org.id).await?.popups;
     let frame_src = shown.map(|v| {
-        let cap = state.keys.mint_cap(&user.id, &v.0, now() + CAP_TTL_SECS);
-        crate::web::share::content_src(&state, &cap, &v.0, &v.2)
+        let cap = state.keys.mint_cap(&user.id, &v.id, now() + CAP_TTL_SECS);
+        crate::web::share::content_src(&state, &cap, &v.id, &v.entrypoint)
     });
 
     Ok(ui::shell(
@@ -462,8 +476,8 @@ async fn view(
                 h1 { (title) }
                 @if archived.is_some() { span.badge { "archived" } }
                 @if let Some(v) = shown {
-                    span.muted { (ui::fmt_time(v.1)) " by " (v.6) }
-                    @if Some(&v.0) == current.as_ref() { span.badge.ok { "current" } } @else { span.badge.warn { "not current" } }
+                    span.muted { (ui::fmt_time(v.created_at)) " by " (v.author) }
+                    @if Some(&v.id) == current.as_ref() { span.badge.ok { "current" } } @else { span.badge.warn { "not current" } }
                 }
                 (crate::web::notify::button(&user, "report", &report_id, following, &base))
                 details {
@@ -474,26 +488,26 @@ async fn view(
                             @for v in &versions {
                                 tr {
                                     td {
-                                        @if v.7.is_some() { span.muted { (ui::fmt_time(v.1)) } }
-                                        @else { a href={ (base) "?v=" (v.0) } { (ui::fmt_time(v.1)) } }
+                                        @if v.withdrawn_at.is_some() { span.muted { (ui::fmt_time(v.created_at)) } }
+                                        @else { a href={ (base) "?v=" (v.id) } { (ui::fmt_time(v.created_at)) } }
                                     }
-                                    td { (v.6) }
-                                    td { (v.3) " · " (ui::fmt_bytes(v.4)) @if v.5 != "[]" { " " span.badge.warn { "warnings" } } }
+                                    td { (v.author) }
+                                    td { (v.file_count) " · " (ui::fmt_bytes(v.total_bytes)) @if v.warnings != "[]" { " " span.badge.warn { "warnings" } } }
                                     td.actions {
-                                        @if v.7.is_some() {
+                                        @if v.withdrawn_at.is_some() {
                                             span.badge { "withdrawn" }
-                                        } @else if Some(&v.0) == current.as_ref() {
+                                        } @else if Some(&v.id) == current.as_ref() {
                                             span.badge.ok { "current" }
                                         } @else {
                                             @if s.can_publish() {
-                                                form method="post" action={ (base) "/versions/" (v.0) "/promote" } {
+                                                form method="post" action={ (base) "/versions/" (v.id) "/promote" } {
                                                     (ui::csrf(&user))
                                                     button.secondary type="submit" { "Make current" }
                                                 }
                                             }
                                             @if s.can_manage() {
                                                 " "
-                                                form method="post" action={ (base) "/versions/" (v.0) "/withdraw" } {
+                                                form method="post" action={ (base) "/versions/" (v.id) "/withdraw" } {
                                                     (ui::csrf(&user))
                                                     button.danger type="submit" { "Withdraw" }
                                                 }
@@ -799,7 +813,7 @@ async fn withdraw(
     .await?;
     tx.commit().await?;
     // Rows stay so audit references resolve; the content goes.
-    state.store.delete_version(&version).await;
+    crate::governance::remove_withdrawn_files(&state, &version).await?;
     Ok(Redirect::to(&format!("{}/r/{report}", s.base())).into_response())
 }
 

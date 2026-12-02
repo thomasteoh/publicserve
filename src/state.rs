@@ -18,6 +18,9 @@ pub struct AppState {
     pub jobs: Arc<crate::jobs::Runner>,
     /// Publishes that may run at once, across uploads, the API and sources.
     pub publish_slots: Arc<tokio::sync::Semaphore>,
+    /// Unwrapped org data keys, by org. Every file served needs one, and the
+    /// wrapped form only changes when the server restarts after a rotation.
+    deks: Arc<std::sync::Mutex<std::collections::HashMap<String, [u8; 32]>>>,
 }
 
 impl AppState {
@@ -42,6 +45,7 @@ impl AppState {
             store,
             jobs: Arc::default(),
             publish_slots: Arc::new(tokio::sync::Semaphore::new(4)),
+            deks: Arc::default(),
         })
     }
 }
@@ -49,6 +53,9 @@ impl AppState {
 impl AppState {
     /// An org's data key, unwrapped with whichever master key version wrapped it.
     pub async fn org_dek(&self, org_id: &str) -> anyhow::Result<[u8; 32]> {
+        if let Some(k) = self.deks.lock().expect("dek cache").get(org_id) {
+            return Ok(*k);
+        }
         let (wrapped, version): (Vec<u8>, i64) =
             sqlx::query_as("SELECT dek_wrapped, key_version FROM orgs WHERE id = ?")
                 .bind(org_id)
@@ -57,6 +64,8 @@ impl AppState {
         if version != self.keys.version {
             anyhow::bail!("org {org_id} has key version {version}, expected {}", self.keys.version);
         }
-        self.keys.unwrap_dek(org_id, &wrapped)
+        let dek = self.keys.unwrap_dek(org_id, &wrapped)?;
+        self.deks.lock().expect("dek cache").insert(org_id.to_string(), dek);
+        Ok(dek)
     }
 }

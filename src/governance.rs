@@ -12,6 +12,8 @@ use crate::state::AppState;
 /// Shortest audit retention an org can choose, in days. 0 means keep forever.
 pub const MIN_RETENTION_DAYS: i64 = 90;
 pub const DELETION_GRACE_DAYS: i64 = 14;
+/// Audit events removed per transaction by retention.
+const PURGE_BATCH: i64 = 5_000;
 
 /// Deletes audit rows while the guard is open. Only called inside a transaction
 /// that has already written a checkpoint, or that removes a whole deleted org.
@@ -60,30 +62,42 @@ pub async fn purge_audit(state: &AppState) -> anyhow::Result<u64> {
             continue;
         }
         let cutoff = now_ms() - days.max(MIN_RETENTION_DAYS) * 86_400_000;
-        let mut tx = state.db.w.begin().await?;
-        let last: Option<(i64, Vec<u8>)> =
-            sqlx::query_as("SELECT seq, mac FROM audit_events WHERE chain = ? AND ts_ms < ? ORDER BY seq DESC LIMIT 1")
-                .bind(&org_id)
-                .bind(cutoff)
-                .fetch_optional(&mut *tx)
-                .await?;
-        let Some((seq, mac)) = last else { continue };
-        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_events WHERE chain = ? AND seq <= ?")
+        let target: Option<i64> = sqlx::query_scalar("SELECT MAX(seq) FROM audit_events WHERE chain = ? AND ts_ms < ?")
             .bind(&org_id)
-            .bind(seq)
-            .fetch_one(&mut *tx)
+            .bind(cutoff)
+            .fetch_one(&state.db.r)
             .await?;
-        audit::append(
-            &mut tx,
-            &state.keys,
-            &Actor::system(),
-            Event::ok(&org_id, "audit.checkpoint").detail(json!({
-                "through_seq": seq, "last_mac": hex::encode(&mac), "deleted": count, "retention_days": days,
-            })),
-        )
-        .await?;
-        total += guarded_delete(&mut tx, &org_id, Some(seq)).await?;
-        tx.commit().await?;
+        let Some(target) = target else { continue };
+        // In batches, each behind its own checkpoint, so a large first purge
+        // doesn't hold the only write connection for minutes, and the chain
+        // verifies after every batch.
+        loop {
+            let mut tx = state.db.w.begin().await?;
+            let batch: Option<(i64, Vec<u8>, i64)> = sqlx::query_as(
+                "SELECT seq, mac, n FROM (SELECT seq, mac, ROW_NUMBER() OVER (ORDER BY seq) AS n FROM audit_events \
+                 WHERE chain = ? AND seq <= ? ORDER BY seq LIMIT ?) ORDER BY seq DESC LIMIT 1",
+            )
+            .bind(&org_id)
+            .bind(target)
+            .bind(PURGE_BATCH)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some((seq, mac, count)) = batch else { break };
+            audit::append(
+                &mut tx,
+                &state.keys,
+                &Actor::system(),
+                Event::ok(&org_id, "audit.checkpoint").detail(json!({
+                    "through_seq": seq, "last_mac": hex::encode(&mac), "deleted": count, "retention_days": days,
+                })),
+            )
+            .await?;
+            total += guarded_delete(&mut tx, &org_id, Some(seq)).await?;
+            tx.commit().await?;
+            if seq >= target {
+                break;
+            }
+        }
     }
     Ok(total)
 }
@@ -205,12 +219,19 @@ pub async fn retain_versions(state: &AppState) -> anyhow::Result<u64> {
                     continue;
                 }
                 let mut tx = state.db.w.begin().await?;
-                let n = sqlx::query("UPDATE versions SET withdrawn_at = ? WHERE id = ? AND withdrawn_at IS NULL")
-                    .bind(now())
-                    .bind(vid)
-                    .execute(&mut *tx)
-                    .await?
-                    .rows_affected();
+                // Checked again in the update: the version may have been promoted
+                // since it was read, and a live share link may be pinned to it.
+                let n = sqlx::query(
+                    "UPDATE versions SET withdrawn_at = ?1 WHERE id = ?2 AND withdrawn_at IS NULL \
+                     AND id IS NOT (SELECT current_version_id FROM reports WHERE id = ?3) \
+                     AND NOT EXISTS (SELECT 1 FROM share_links WHERE version_id = ?2 AND revoked_at IS NULL AND expires_at > ?1)",
+                )
+                .bind(now())
+                .bind(vid)
+                .bind(&report_id)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
                 if n == 1 {
                     audit::append(
                         &mut tx,
@@ -225,13 +246,24 @@ pub async fn retain_versions(state: &AppState) -> anyhow::Result<u64> {
                 }
                 tx.commit().await?;
                 if n == 1 {
-                    state.store.delete_version(vid).await;
+                    remove_withdrawn_files(state, vid).await?;
                     withdrawn += 1;
                 }
             }
         }
     }
     Ok(withdrawn)
+}
+
+/// Deletes a withdrawn version's files and records that it did.
+pub async fn remove_withdrawn_files(state: &AppState, version_id: &str) -> anyhow::Result<()> {
+    state.store.delete_version(version_id).await;
+    sqlx::query("UPDATE versions SET files_removed_at = ? WHERE id = ?")
+        .bind(now())
+        .bind(version_id)
+        .execute(&state.db.w)
+        .await?;
+    Ok(())
 }
 
 /// Deletes orgs whose grace period has ended: content first, then rows (which

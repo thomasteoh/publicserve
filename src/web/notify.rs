@@ -68,7 +68,8 @@ async fn toggle(
 ) -> AppResult<Response> {
     user.check_csrf(&f.csrf)?;
     // Only return to our own pages.
-    if !f.next.starts_with('/') || f.next.starts_with("//") {
+    // Browsers treat a backslash like a slash, so "/\evil.example" is off-site too.
+    if !f.next.starts_with('/') || f.next.starts_with("//") || f.next.contains('\\') {
         return Err(bad("Bad return address."));
     }
     let org_id: String = match scope_type.as_str() {
@@ -133,7 +134,9 @@ pub async fn enqueue(
         queued += sqlx::query(concat!(
             "INSERT OR IGNORE INTO mail_queue (id, user_id, version_id, sender_label, message, created_at) \
              SELECT lower(hex(randomblob(16))), u.id, ?1, ?2, ?3, unixepoch() FROM users u JOIN reports r ON r.id = ?4 \
-             WHERE u.status = 'active' AND u.id IS NOT ?5 AND ",
+             WHERE u.status = 'active' AND u.id IS NOT ?5 \
+               AND u.id IN (SELECT user_id FROM org_members WHERE org_id = r.org_id \
+                            UNION SELECT user_id FROM report_grants WHERE report_id = r.id) AND ",
             crate::can_read_report!()
         ))
         .bind(version_id)

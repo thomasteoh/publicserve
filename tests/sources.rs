@@ -134,6 +134,7 @@ fn s3_writer(prefix: &str) -> Option<(std::sync::Arc<dyn object_store::ObjectSto
 }
 
 #[tokio::test]
+#[ignore = "needs an S3 test store; CI runs it with --include-ignored"]
 async fn s3_folders_import_once_and_update_on_change() {
     let prefix = format!("src-{}", publicserve::db::new_id().to_lowercase());
     let Some((bucket, endpoint)) = s3_writer(&prefix) else {
@@ -212,6 +213,7 @@ async fn s3_folders_import_once_and_update_on_change() {
 }
 
 #[tokio::test]
+#[ignore = "needs an Azure test store; CI runs it with --include-ignored"]
 async fn azure_files_import_with_the_sync_api() {
     let Ok(endpoint) = std::env::var("PUBLICSERVE_TEST_AZURE_ENDPOINT") else {
         eprintln!("skipped: PUBLICSERVE_TEST_AZURE_ENDPOINT not set");
@@ -293,6 +295,7 @@ async fn azure_files_import_with_the_sync_api() {
 }
 
 #[tokio::test]
+#[ignore = "needs an S3 test store; CI runs it with --include-ignored"]
 async fn sources_keep_to_their_own_reports_and_dont_retry_unchanged_failures() {
     let prefix = format!("own-{}", publicserve::db::new_id().to_lowercase());
     let Some((bucket, endpoint)) = s3_writer(&prefix) else {

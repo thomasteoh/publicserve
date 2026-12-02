@@ -204,51 +204,96 @@ impl ChainReport {
     }
 }
 
-/// Verifies one chain's events, given in sequence order. Each event is checked
-/// with the key version it was signed under, and key versions may only rise
-/// along a chain, so a retired key can't sign events after its successor has.
-/// If retention has removed the start of the chain, the first remaining event
-/// must link to the MAC recorded by a signed `audit.checkpoint` event later in
-/// the same chain.
-pub fn verify_rows<'a>(ring: &KeyRing, chain: &str, rows: impl IntoIterator<Item = &'a Row>) -> ChainReport {
-    let rows: Vec<&Row> = rows.into_iter().collect();
-    let checkpoints: Vec<String> = rows
-        .iter()
-        .filter(|r| r.action == "audit.checkpoint")
-        .filter_map(|r| serde_json::from_str::<Value>(&r.detail).ok()?.get("last_mac")?.as_str().map(str::to_string))
-        .collect();
-    let mut prev: Vec<u8> = Vec::new();
-    let mut events = 0;
-    let mut newest_key = i64::MIN;
-    for (i, row) in rows.iter().enumerate() {
-        events += 1;
-        if row.key_version < newest_key {
-            return ChainReport::broken(
+/// Checks a chain one event at a time, so a long chain never has to be held in
+/// memory. Each event is checked with the key version it was signed under, and
+/// key versions may only rise along a chain, so a retired key can't sign events
+/// after its successor has. If retention has removed the start of the chain,
+/// the first remaining event must link to the MAC recorded by a signed
+/// `audit.checkpoint` event in the same chain (`checkpoints`).
+pub struct Verifier<'a> {
+    ring: &'a KeyRing,
+    chain: String,
+    checkpoints: std::collections::HashSet<String>,
+    prev: Vec<u8>,
+    events: u64,
+    newest_key: i64,
+    broken: Option<ChainReport>,
+}
+
+impl<'a> Verifier<'a> {
+    pub fn new(ring: &'a KeyRing, chain: &str, checkpoints: std::collections::HashSet<String>) -> Self {
+        Verifier {
+            ring,
+            chain: chain.into(),
+            checkpoints,
+            prev: Vec::new(),
+            events: 0,
+            newest_key: i64::MIN,
+            broken: None,
+        }
+    }
+
+    /// Checks the next event. Returns false once the chain is broken.
+    pub fn push(&mut self, row: &Row) -> bool {
+        if self.broken.is_some() {
+            return false;
+        }
+        self.events += 1;
+        let chain = self.chain.as_str();
+        if row.key_version < self.newest_key {
+            self.broken = Some(ChainReport::broken(
                 chain,
-                events,
+                self.events,
                 row.seq,
-                Some(format!("signed with key version {} after version {newest_key}", row.key_version)),
-            );
+                Some(format!("signed with key version {} after version {}", row.key_version, self.newest_key)),
+            ));
+            return false;
         }
-        newest_key = row.key_version;
+        self.newest_key = row.key_version;
         let stored_prev = row.prev_mac.clone().unwrap_or_default();
-        if i == 0 && !stored_prev.is_empty() && checkpoints.contains(&hex::encode(&stored_prev)) {
-            prev = stored_prev.clone();
+        if self.events == 1 && !stored_prev.is_empty() && self.checkpoints.contains(&hex::encode(&stored_prev)) {
+            self.prev = stored_prev.clone();
         }
-        let Some(expected) = ring.audit_mac_for(row.key_version, &prev, &row.canonical_bytes()) else {
-            return ChainReport::broken(
+        let Some(expected) = self.ring.audit_mac_for(row.key_version, &self.prev, &row.canonical_bytes()) else {
+            self.broken = Some(ChainReport::broken(
                 chain,
-                events,
+                self.events,
                 row.seq,
                 Some(format!("unknown key version {}", row.key_version)),
-            );
+            ));
+            return false;
         };
-        if !ct_eq(&stored_prev, &prev) || !ct_eq(&expected, &row.mac) || row.chain != chain {
-            return ChainReport::broken(chain, events, row.seq, None);
+        if !ct_eq(&stored_prev, &self.prev) || !ct_eq(&expected, &row.mac) || row.chain != chain {
+            self.broken = Some(ChainReport::broken(chain, self.events, row.seq, None));
+            return false;
         }
-        prev = row.mac.clone();
+        self.prev = row.mac.clone();
+        true
     }
-    ChainReport { chain: chain.into(), events, broken_at: None, problem: None }
+
+    pub fn finish(self) -> ChainReport {
+        self.broken.unwrap_or(ChainReport { chain: self.chain, events: self.events, broken_at: None, problem: None })
+    }
+}
+
+/// The `last_mac` values of a set of checkpoint events.
+fn checkpoint_macs<'r>(rows: impl IntoIterator<Item = &'r Row>) -> std::collections::HashSet<String> {
+    rows.into_iter()
+        .filter(|r| r.action == "audit.checkpoint")
+        .filter_map(|r| serde_json::from_str::<Value>(&r.detail).ok()?.get("last_mac")?.as_str().map(str::to_string))
+        .collect()
+}
+
+/// Verifies one chain's events, given in sequence order (an export, say).
+pub fn verify_rows<'a>(ring: &KeyRing, chain: &str, rows: impl IntoIterator<Item = &'a Row>) -> ChainReport {
+    let rows: Vec<&Row> = rows.into_iter().collect();
+    let mut v = Verifier::new(ring, chain, checkpoint_macs(rows.iter().copied()));
+    for row in rows {
+        if !v.push(row) {
+            break;
+        }
+    }
+    v.finish()
 }
 
 /// Verifies every chain in the database, plus what the rows alone can't show:
@@ -267,17 +312,38 @@ pub async fn verify_db(pool: &sqlx::SqlitePool, keys: &KeyRing) -> sqlx::Result<
     .await?;
     let mut out = Vec::new();
     for chain in chains {
-        let rows: Vec<Row> = sqlx::query_as("SELECT * FROM audit_events WHERE chain = ? ORDER BY seq")
-            .bind(&chain)
-            .fetch_all(pool)
-            .await?;
+        let checkpoints: std::collections::HashSet<String> = sqlx::query_scalar(
+            "SELECT json_extract(detail, '$.last_mac') FROM audit_events \
+             WHERE chain = ? AND action = 'audit.checkpoint' AND json_extract(detail, '$.last_mac') IS NOT NULL",
+        )
+        .bind(&chain)
+        .fetch_all(pool)
+        .await?
+        .into_iter()
+        .collect();
         let head: Option<(i64, Vec<u8>)> = sqlx::query_as("SELECT seq, mac FROM audit_heads WHERE chain = ?")
             .bind(&chain)
             .fetch_optional(pool)
             .await?;
-        let mut report = verify_rows(keys, &chain, &rows);
+        // Streamed, so a chain of millions of events isn't held in memory.
+        let mut v = Verifier::new(keys, &chain, checkpoints);
+        let mut last: Option<Row> = None;
+        {
+            use futures_util::TryStreamExt;
+            let mut rows = sqlx::query_as::<_, Row>("SELECT * FROM audit_events WHERE chain = ? ORDER BY seq")
+                .bind(&chain)
+                .fetch(pool);
+            while let Some(row) = rows.try_next().await? {
+                let ok = v.push(&row);
+                last = Some(row);
+                if !ok {
+                    break;
+                }
+            }
+        }
+        let mut report = v.finish();
         if report.broken_at.is_none() {
-            let last = rows.last();
+            let last = last.as_ref();
             report = match (head, last) {
                 (None, _) => ChainReport::broken(&chain, report.events, 0, Some("no recorded head".into())),
                 (Some((seq, _)), None) => {
@@ -333,6 +399,33 @@ pub async fn page(pool: &sqlx::SqlitePool, chain: &str, before_seq: Option<i64>,
         .await
 }
 
+/// A chain as JSON Lines, read a thousand events at a time.
+pub fn export_stream(
+    pool: sqlx::SqlitePool,
+    chain: String,
+) -> impl futures_util::Stream<Item = Result<bytes::Bytes, std::io::Error>> + Send + 'static {
+    futures_util::stream::try_unfold((pool, chain, 0i64, false), |(pool, chain, after, done)| async move {
+        if done {
+            return Ok(None);
+        }
+        let rows: Vec<Row> =
+            sqlx::query_as("SELECT * FROM audit_events WHERE chain = ? AND seq > ? ORDER BY seq LIMIT 1000")
+                .bind(&chain)
+                .bind(after)
+                .fetch_all(&pool)
+                .await
+                .map_err(std::io::Error::other)?;
+        let Some(last) = rows.last().map(|r| r.seq) else { return Ok(None) };
+        let mut out = String::new();
+        for r in &rows {
+            out.push_str(&serde_json::to_string(r).map_err(std::io::Error::other)?);
+            out.push('\n');
+        }
+        let done = rows.len() < 1000;
+        Ok(Some((bytes::Bytes::from(out), (pool, chain, last, done))))
+    })
+}
+
 pub async fn all(pool: &sqlx::SqlitePool, chain: &str) -> sqlx::Result<Vec<Row>> {
     sqlx::query_as("SELECT * FROM audit_events WHERE chain = ? ORDER BY seq").bind(chain).fetch_all(pool).await
 }
@@ -365,27 +458,56 @@ mod hex_opt {
 pub async fn target_names(
     pool: &sqlx::SqlitePool,
     rows: &[Row],
+    org: Option<&str>,
 ) -> sqlx::Result<std::collections::HashMap<String, String>> {
+    // Names come only from the org whose log this is. The platform log (org None)
+    // names organisations and people, never an org's reports, spaces or links.
     let mut names = std::collections::HashMap::new();
     for r in rows {
         let (Some(kind), Some(id)) = (r.target_type.as_deref(), r.target_id.as_deref()) else { continue };
         if names.contains_key(id) {
             continue;
         }
-        let name: Option<String> = match kind {
-            "report" => {
-                sqlx::query_scalar("SELECT title FROM reports WHERE id = ?").bind(id).fetch_optional(pool).await?
+        let name: Option<String> = match (kind, org) {
+            ("report", Some(o)) => {
+                sqlx::query_scalar("SELECT title FROM reports WHERE id = ? AND org_id = ?")
+                    .bind(id)
+                    .bind(o)
+                    .fetch_optional(pool)
+                    .await?
             }
-            "version" => {
+            ("version", Some(o)) => {
                 sqlx::query_scalar(
                     "SELECT r.title || ', version of ' || strftime('%Y-%m-%d %H:%M', v.created_at, 'unixepoch') \
-                 FROM versions v JOIN reports r ON r.id = v.report_id WHERE v.id = ?",
+                     FROM versions v JOIN reports r ON r.id = v.report_id WHERE v.id = ? AND v.org_id = ?",
                 )
                 .bind(id)
+                .bind(o)
                 .fetch_optional(pool)
                 .await?
             }
-            "user" => {
+            ("space", Some(o)) => {
+                sqlx::query_scalar("SELECT name FROM spaces WHERE id = ? AND org_id = ?")
+                    .bind(id)
+                    .bind(o)
+                    .fetch_optional(pool)
+                    .await?
+            }
+            ("share_link", Some(o)) => {
+                sqlx::query_scalar("SELECT label FROM share_links WHERE id = ? AND org_id = ?")
+                    .bind(id)
+                    .bind(o)
+                    .fetch_optional(pool)
+                    .await?
+            }
+            ("token", Some(o)) => {
+                sqlx::query_scalar("SELECT name FROM api_tokens WHERE id = ? AND org_id = ?")
+                    .bind(id)
+                    .bind(o)
+                    .fetch_optional(pool)
+                    .await?
+            }
+            ("user", _) => {
                 sqlx::query_scalar(
                     "SELECT COALESCE(display_name || ' <' || email || '>', email) FROM users WHERE id = ?",
                 )
@@ -393,13 +515,8 @@ pub async fn target_names(
                 .fetch_optional(pool)
                 .await?
             }
-            "space" => sqlx::query_scalar("SELECT name FROM spaces WHERE id = ?").bind(id).fetch_optional(pool).await?,
-            "org" => sqlx::query_scalar("SELECT name FROM orgs WHERE id = ?").bind(id).fetch_optional(pool).await?,
-            "share_link" => {
-                sqlx::query_scalar("SELECT label FROM share_links WHERE id = ?").bind(id).fetch_optional(pool).await?
-            }
-            "token" => {
-                sqlx::query_scalar("SELECT name FROM api_tokens WHERE id = ?").bind(id).fetch_optional(pool).await?
+            ("org", None) => {
+                sqlx::query_scalar("SELECT name FROM orgs WHERE id = ?").bind(id).fetch_optional(pool).await?
             }
             _ => None,
         };

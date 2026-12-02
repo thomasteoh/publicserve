@@ -42,7 +42,10 @@ pub async fn form(State(state): State<AppState>, MaybeUser(user): MaybeUser, jar
     }
     let pending = auth::bootstrap_pending(&state.db.r).await?;
     let unconfigured = pending && state.cfg.bootstrap_admin_email.is_none();
-    let jar = jar.add(auth::cookie(&state, login_cookie_name(&state), random_token(), Some(LOGIN_TTL_SECS)));
+    // Keep an existing nonce: a second tab or "try again" mustn't orphan a link
+    // already sent to this browser, which strict binding would then refuse.
+    let nonce = jar.get(&login_cookie_name(&state)).map(|c| c.value().to_string()).unwrap_or_else(random_token);
+    let jar = jar.add(auth::cookie(&state, login_cookie_name(&state), nonce, Some(LOGIN_TTL_SECS)));
     let body = ui::shell(
         "Sign in",
         None,

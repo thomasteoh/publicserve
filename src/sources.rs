@@ -244,7 +244,14 @@ pub async fn list_items(store: &dyn ObjectStore, layout: &str) -> anyhow::Result
 /// Turns a folder or file name into a report slug: lowercase letters, digits and
 /// single hyphens, 2 to 40 characters.
 pub fn slugify(name: &str) -> Option<String> {
-    let stem = name.strip_suffix(".html").or_else(|| name.strip_suffix(".htm")).unwrap_or(name);
+    let lower = name.to_ascii_lowercase();
+    let stem = if lower.ends_with(".html") {
+        &name[..name.len() - 5]
+    } else if lower.ends_with(".htm") {
+        &name[..name.len() - 4]
+    } else {
+        name
+    };
     let mut out = String::new();
     for c in stem.chars().flat_map(char::to_lowercase) {
         if c.is_ascii_alphanumeric() {
@@ -630,7 +637,7 @@ async fn import_item(
         (zip_path, Kind::Zip, manifest)
     };
 
-    let (slug, space_id) = report_for(state, source, item, &manifest).await?;
+    let (slug, space_id, new_only) = report_for(state, source, item, &manifest).await?;
     let title = manifest.get("title").cloned().unwrap_or_else(|| item.key.clone());
     let upload_file = TempPath(work.0.join("upload"));
     tokio::fs::rename(&upload_path, &upload_file.0).await?;
@@ -640,7 +647,7 @@ async fn import_item(
     let p = publish::publish(
         state,
         &actor,
-        Target { org_id: &source.org_id, space_id: &space_id, slug: &slug, title: Some(&title) },
+        Target { org_id: &source.org_id, space_id: &space_id, slug: &slug, title: Some(&title), new_only },
         Upload {
             file: upload_file,
             kind,
@@ -661,7 +668,7 @@ async fn import_item(
     Ok((p.report_id, p.version_id, slug))
 }
 
-/// Where an item publishes: (slug, space id). An item that has published before
+/// Where an item publishes: (slug, space id, whether it's a new report). An item that has published before
 /// goes to the same report, wherever it has since been moved or renamed. A new
 /// item gets a slug from its manifest or name, and may not take over a report
 /// that the source didn't create, or that another of its items publishes to.
@@ -670,7 +677,7 @@ async fn report_for(
     source: &Source,
     item: &Item,
     manifest: &HashMap<String, String>,
-) -> anyhow::Result<(String, String)> {
+) -> anyhow::Result<(String, String, bool)> {
     let bound: Option<(String, String)> = sqlx::query_as(
         "SELECT r.slug, r.space_id FROM source_items i JOIN reports r ON r.id = i.report_id \
          WHERE i.source_id = ? AND i.item_key = ?",
@@ -679,8 +686,8 @@ async fn report_for(
     .bind(&item.key)
     .fetch_optional(&state.db.r)
     .await?;
-    if let Some(found) = bound {
-        return Ok(found);
+    if let Some((slug, space)) = bound {
+        return Ok((slug, space, false));
     }
     let slug = match manifest.get("slug") {
         Some(s) if crate::web::valid_slug(s) => s.clone(),
@@ -713,7 +720,7 @@ async fn report_for(
             ),
         }));
     }
-    Ok((slug, source.space_id.clone()))
+    Ok((slug, source.space_id.clone(), true))
 }
 
 /// Downloads one object, stopping if it goes past `budget` bytes, which it
@@ -777,6 +784,7 @@ mod tests {
         assert_eq!(slugify("Q3 Board Pack.html").as_deref(), Some("q3-board-pack"));
         assert_eq!(slugify("ward_7--safety").as_deref(), Some("ward-7-safety"));
         assert_eq!(slugify("!!").as_deref(), None);
+        assert_eq!(slugify("Q3.HTML").as_deref(), Some("q3"));
         assert_eq!(slugify(&"x".repeat(60)).map(|s| s.len()), Some(40));
     }
 

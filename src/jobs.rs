@@ -197,6 +197,15 @@ async fn housekeeping(state: &AppState) -> anyhow::Result<String> {
     sqlx::query("DELETE FROM mail_queue WHERE sent_at < ?").bind(t - SENT_MAIL_KEEP_SECS).execute(&state.db.w).await?;
     // Uploads abandoned mid-way, such as by a dropped connection.
     let abandoned = crate::content::sweep_pending(state, PENDING_UPLOAD_MAX_SECS).await?;
+    // Files of withdrawn versions left behind by a crash between the two steps.
+    let leftover: Vec<String> =
+        sqlx::query_scalar("SELECT id FROM versions WHERE withdrawn_at < ? AND files_removed_at IS NULL LIMIT 500")
+            .bind(t - 3600)
+            .fetch_all(&state.db.r)
+            .await?;
+    for id in &leftover {
+        crate::governance::remove_withdrawn_files(state, id).await?;
+    }
 
     let mut temps = 0;
     let mut dir = tokio::fs::read_dir(&state.store.tmp).await?;
@@ -208,7 +217,10 @@ async fn housekeeping(state: &AppState) -> anyhow::Result<String> {
             temps += 1;
         }
     }
-    Ok(format!("removed {tokens} login tokens, {sessions} sessions, {temps} temp files, {abandoned} abandoned uploads"))
+    Ok(format!(
+        "removed {tokens} login tokens, {sessions} sessions, {temps} temp files, {abandoned} abandoned uploads, {} withdrawn versions' files",
+        leftover.len()
+    ))
 }
 
 async fn audit_verify(state: &AppState) -> anyhow::Result<String> {

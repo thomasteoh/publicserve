@@ -21,6 +21,10 @@ pub struct Target<'a> {
     pub slug: &'a str,
     /// Required when the report doesn't exist yet. Ignored otherwise.
     pub title: Option<&'a str>,
+    /// Only create: refuse if the slug already belongs to a report. Callers that
+    /// checked the slug earlier set this, so a report created in between isn't
+    /// silently given their upload as a new version.
+    pub new_only: bool,
 }
 
 pub struct Upload {
@@ -123,6 +127,9 @@ async fn commit(
             .fetch_optional(&mut *tx)
             .await?;
     let (report_id, has_current, created) = match existing {
+        Some(_) if target.new_only => {
+            return Err(bad(format!("The slug {} was taken a moment ago. Choose another.", target.slug)));
+        }
         Some((_, _, Some(_))) => return Err(bad("That report is archived. Unarchive it before publishing.")),
         Some((id, current, None)) => (id, current.is_some(), false),
         None => {

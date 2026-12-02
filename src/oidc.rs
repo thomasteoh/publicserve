@@ -105,12 +105,16 @@ struct Cached {
 static CACHE: LazyLock<Mutex<HashMap<String, Cached>>> = LazyLock::new(Default::default);
 const CACHE_FOR: Duration = Duration::from_secs(3600);
 
+/// One client for every provider call, so connections are reused.
 pub fn http() -> reqwest::Client {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .expect("static client configuration")
+    static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("static client configuration")
+    });
+    CLIENT.clone()
 }
 
 pub async fn discover(p: &Provider) -> anyhow::Result<Discovery> {

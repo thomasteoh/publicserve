@@ -422,7 +422,7 @@ async fn audit_page(
         return Err(AppError::NotFound);
     }
     let rows = audit::page(&state.db.r, &org.id, q.before, 100).await?;
-    let names = audit::target_names(&state.db.r, &rows).await?;
+    let names = audit::target_names(&state.db.r, &rows, Some(&org.id)).await?;
     let checked = q.fingerprint_result(&state.db.r, &org.id).await?;
     let mut tx = state.db.w.begin().await?;
     audit::append(&mut tx, &state.keys, &user.actor(&client), Event::ok(&org.id, "audit.read")).await?;
@@ -459,12 +459,8 @@ async fn audit_export(
     let mut tx = state.db.w.begin().await?;
     audit::append(&mut tx, &state.keys, &user.actor(&client), Event::ok(&org.id, "audit.exported")).await?;
     tx.commit().await?;
-    let rows = audit::all(&state.db.r, &org.id).await?;
-    let mut body = String::new();
-    for r in &rows {
-        body.push_str(&serde_json::to_string(r)?);
-        body.push('\n');
-    }
+    // Streamed a page at a time, so a long log isn't built up in memory.
+    let body = axum::body::Body::from_stream(audit::export_stream(state.db.r.clone(), org.id.clone()));
     let filename = format!("attachment; filename=\"publicserve-audit-{}.jsonl\"", org.slug);
     Ok(([(header::CONTENT_TYPE, "application/x-ndjson".to_string()), (header::CONTENT_DISPOSITION, filename)], body)
         .into_response())

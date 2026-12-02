@@ -53,7 +53,7 @@ pub fn content_src(state: &AppState, cap: &str, version_id: &str, entrypoint: &s
 
 /// Percent-encodes one path segment. Form encoding would turn spaces into `+`,
 /// which a path doesn't decode.
-fn encode_segment(seg: &str) -> String {
+pub(crate) fn encode_segment(seg: &str) -> String {
     let mut out = String::with_capacity(seg.len());
     for b in seg.bytes() {
         if b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@".contains(&b) {

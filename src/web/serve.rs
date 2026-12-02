@@ -153,15 +153,30 @@ async fn serve_path(
     let user_id = principal;
 
     let path = if path.is_empty() || path.ends_with('/') { format!("{path}index.html") } else { path };
-    let (storage_key, size, entrypoint): (String, i64, String) = sqlx::query_as(
+    let found: Option<(String, i64, String)> = sqlx::query_as(
         "SELECT f.storage_key, f.size, v.entrypoint FROM version_files f JOIN versions v ON v.id = f.version_id \
          WHERE f.version_id = ? AND f.path = ?",
     )
     .bind(&version)
     .bind(&path)
     .fetch_optional(&state.db.r)
-    .await?
-    .ok_or(AppError::NotFound)?;
+    .await?;
+    let Some((storage_key, size, entrypoint)) = found else {
+        // A folder asked for without its trailing slash: send the browser to the
+        // folder, so the page's relative links resolve inside it.
+        let folder_index: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM version_files WHERE version_id = ? AND path = ?)")
+                .bind(&version)
+                .bind(format!("{path}/index.html"))
+                .fetch_one(&state.db.r)
+                .await?;
+        if folder_index {
+            let last = path.rsplit('/').next().unwrap_or(&path);
+            let to = format!("{}/", crate::web::share::encode_segment(last));
+            return Ok((StatusCode::MOVED_PERMANENTLY, [(header::LOCATION, to)]).into_response());
+        }
+        return Err(AppError::NotFound);
+    };
 
     let dek = state.org_dek(&v.org_id).await?;
     let size = size as u64;

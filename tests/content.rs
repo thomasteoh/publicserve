@@ -1158,3 +1158,80 @@ async fn passcode_guessing_from_many_addresses_locks_the_link() {
     assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "locked even for the right passcode");
     assert!(r.text().contains("Too many wrong passcodes"));
 }
+
+#[tokio::test]
+async fn retention_keeps_versions_that_share_links_pin() {
+    let t = TestApp::new().await;
+    let mut w = world(&t).await;
+    publish_html(&t, &mut w.carol).await;
+    set_sharing(&t, &mut w.ada, false, "", true, false).await;
+    let v1 = q_str(&t, "SELECT id FROM versions").await;
+    // A link pinned to the first version.
+    let csrf = t.csrf(&mut w.ada).await;
+    let r = t
+        .post(
+            &mut w.ada,
+            "/o/acme/s/finance/r/q3/links",
+            &[("_csrf", &csrf), ("label", "pinned"), ("days", "7"), ("pin", "1")],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let pinned: Option<String> =
+        sqlx::query_scalar("SELECT version_id FROM share_links").fetch_one(&t.state.db.r).await.unwrap();
+    let csrf = t.csrf(&mut w.carol).await;
+    for n in 0..2 {
+        let body = format!("<p>v{n}</p>");
+        upload(
+            &t,
+            &mut w.carol,
+            "/o/acme/s/finance/r/q3/versions",
+            &[("_csrf", &csrf), ("promote", "1")],
+            ("q.html", body.as_bytes()),
+        )
+        .await;
+    }
+    let csrf = t.csrf(&mut w.ada).await;
+    t.post(&mut w.ada, "/o/acme/s/finance/retention", &[("_csrf", &csrf), ("keep_versions", "1"), ("keep_days", "")])
+        .await;
+    publicserve::jobs::run(&t.state, "retention").await.unwrap();
+    let v1_withdrawn: Option<i64> = sqlx::query_scalar("SELECT withdrawn_at FROM versions WHERE id = ?")
+        .bind(&v1)
+        .fetch_one(&t.state.db.r)
+        .await
+        .unwrap();
+    assert_eq!(pinned.as_deref(), Some(v1.as_str()));
+    assert_eq!(v1_withdrawn, None, "a live link pins it");
+    let others: i64 = q_i64(&t, "SELECT COUNT(*) FROM versions WHERE withdrawn_at IS NOT NULL").await;
+    assert_eq!(others, 1, "the unpinned old version still goes");
+    let removed: i64 =
+        q_i64(&t, "SELECT COUNT(*) FROM versions WHERE withdrawn_at IS NOT NULL AND files_removed_at IS NULL").await;
+    assert_eq!(removed, 0, "withdrawn versions' files are recorded as removed");
+}
+
+#[tokio::test]
+async fn folders_without_a_slash_redirect_and_return_addresses_stay_local() {
+    let t = TestApp::new().await;
+    let mut w = world(&t).await;
+    let csrf = t.csrf(&mut w.carol).await;
+    let zip = zip_of(&[("index.html", b"<a href=sub>sub</a>"), ("sub/index.html", b"<p>inside</p>")]);
+    let r = upload(
+        &t,
+        &mut w.carol,
+        "/o/acme/s/finance/reports",
+        &[("_csrf", &csrf), ("title", "Site"), ("slug", "site")],
+        ("s.zip", &zip),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let src = iframe_src(&t.get(&mut w.bob, "/o/acme/s/finance/r/site").await.text());
+    let r = t.get(&mut Browser::default(), &src.replace("/index.html", "/sub")).await;
+    assert_eq!(r.status, StatusCode::MOVED_PERMANENTLY);
+    assert_eq!(r.location(), Some("sub/"));
+
+    let rid = report_id(&t, "site").await;
+    let csrf = t.csrf(&mut w.bob).await;
+    let r = t
+        .post(&mut w.bob, &format!("/subscriptions/report/{rid}"), &[("_csrf", &csrf), ("next", "/\\evil.example")])
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+}

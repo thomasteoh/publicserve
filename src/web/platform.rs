@@ -259,7 +259,8 @@ async fn set_user_status(
         _ => return Err(bad("Unknown status.")),
     };
     if current == new_status {
-        return Ok(Redirect::to(&format!("/admin/users?email={email}")).into_response());
+        let q: String = url::form_urlencoded::byte_serialize(email.as_bytes()).collect();
+        return Ok(Redirect::to(&format!("/admin/users?email={q}")).into_response());
     }
     sqlx::query("UPDATE users SET status = ? WHERE id = ?").bind(new_status).bind(&user_id).execute(&mut *tx).await?;
     if new_status == "disabled" && active_platform_admins(&mut tx).await? == 0 {
@@ -796,7 +797,7 @@ async fn audit_page(
 ) -> AppResult<Markup> {
     user.require_platform_admin()?;
     let rows = audit::page(&state.db.r, PLATFORM, q.before, 100).await?;
-    let names = audit::target_names(&state.db.r, &rows).await?;
+    let names = audit::target_names(&state.db.r, &rows, None).await?;
     let checked = q.fingerprint_result(&state.db.r, PLATFORM).await?;
     let mut tx = state.db.w.begin().await?;
     audit::append(&mut tx, &state.keys, &user.actor(&client), Event::ok(PLATFORM, "audit.read")).await?;

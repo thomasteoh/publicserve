@@ -115,6 +115,7 @@ async fn exercise_store(url: &str) {
 }
 
 #[tokio::test]
+#[ignore = "needs an S3 test store; CI runs it with --include-ignored"]
 async fn s3_store_round_trips() {
     let Ok(url) = std::env::var("PUBLICSERVE_TEST_S3") else {
         eprintln!("skipped: PUBLICSERVE_TEST_S3 not set");
@@ -124,6 +125,7 @@ async fn s3_store_round_trips() {
 }
 
 #[tokio::test]
+#[ignore = "needs an Azure test store; CI runs it with --include-ignored"]
 async fn azure_store_round_trips() {
     let Ok(url) = std::env::var("PUBLICSERVE_TEST_AZURE") else {
         eprintln!("skipped: PUBLICSERVE_TEST_AZURE not set");
@@ -133,6 +135,7 @@ async fn azure_store_round_trips() {
 }
 
 #[tokio::test]
+#[ignore = "needs an S3 test store; CI runs it with --include-ignored"]
 async fn the_whole_app_runs_on_s3() {
     let Ok(url) = std::env::var("PUBLICSERVE_TEST_S3") else {
         eprintln!("skipped: PUBLICSERVE_TEST_S3 not set");

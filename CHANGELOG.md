@@ -66,6 +66,20 @@ After upgrading:
 - `rotate-keys --revoke-old`, for a key that may have been exposed, stops every API token and share link made under earlier keys.
 - Docs no longer say org admins can verify exports offline; that needs the master key.
 
+### Performance and smaller fixes
+- Unwrapped organisation keys are cached, so serving each file of a multi-file report no longer unwraps the key again. Provider sign-ins reuse one HTTP client.
+- Audit retention deletes in batches of 5,000, each behind its own checkpoint, so a first purge doesn't hold the database for minutes. Verification streams each chain, and the audit export streams too, instead of holding whole chains in memory.
+- New indexes for the digest, retention, exports and settings counts. "Notify everyone" only considers the organisation's members and the report's grantees.
+- Version retention re-checks inside its transaction, so it can't withdraw a version promoted a moment earlier, and it keeps versions a live share link is pinned to. Files of withdrawn versions left behind by a crash are removed by housekeeping.
+- The platform audit log no longer shows organisations' report titles or space names, and an org's log only names things in that org.
+- Following a space or report ends when it's deleted.
+- A report created while you were filling in the upload form isn't silently given your upload as a new version.
+- A folder address without its trailing slash redirects to the folder. `Q3.HTML` from a source becomes slug `q3`.
+- A backslash return address (`/\evil.example`) is refused, and two more redirects encode their values.
+- A second sign-in tab, or "try again", keeps the browser's sign-in nonce, so strict binding no longer refuses the link already sent.
+- A stored file shorter than its recorded size is an error, not a crash of the request.
+- Tests that need S3 or Azure show as ignored locally rather than passing silently; CI runs them.
+
 ### Releases and CI
 - Release images are only built after the full CI suite passes, including tag builds, which used to skip it. A tag must match the version in `Cargo.toml`. Release runs for a branch go one at a time, in order, so `:edge` can't end up on an older commit.
 - Every architecture is scanned before tagging (only amd64 was). Registry credentials go to the scanner through the environment.

@@ -277,7 +277,9 @@ fn decrypt_chunks(
             let plain = fc.open(i as u32, is_final, &sealed).map_err(io::Error::other)?;
             let start = if i == first { lo } else { 0 };
             let end = if i == last { hi.unwrap_or(plain.len()).min(plain.len()) } else { plain.len() };
-            Ok(Some((Bytes::copy_from_slice(&plain[start..end]), (inner, buf, fc, i + 1))))
+            // A stored file shorter than its recorded size is an error, not a panic.
+            let part = plain.get(start..end).ok_or_else(|| io::Error::other("content is shorter than recorded"))?;
+            Ok(Some((Bytes::copy_from_slice(part), (inner, buf, fc, i + 1))))
         },
     )
 }

@@ -183,7 +183,13 @@ async fn api_publish(
     let p = publish::publish(
         &state,
         &actor,
-        Target { org_id: &token.org_id, space_id: &token.space_id, slug: &slug, title: title.as_deref() },
+        Target {
+            org_id: &token.org_id,
+            space_id: &token.space_id,
+            slug: &slug,
+            title: title.as_deref(),
+            new_only: false,
+        },
         Upload {
             file,
             kind,
