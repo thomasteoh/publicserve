@@ -16,7 +16,11 @@ pub const DELETION_GRACE_DAYS: i64 = 14;
 /// Deletes audit rows while the guard is open. Only called inside a transaction
 /// that has already written a checkpoint, or that removes a whole deleted org.
 async fn guarded_delete(conn: &mut SqliteConnection, chain: &str, through_seq: Option<i64>) -> sqlx::Result<u64> {
-    sqlx::query("UPDATE audit_guard SET purging = 1 WHERE id = 1").execute(&mut *conn).await?;
+    sqlx::query("UPDATE audit_guard SET purging = 1, chain = ?, through_seq = ? WHERE id = 1")
+        .bind(chain)
+        .bind(through_seq)
+        .execute(&mut *conn)
+        .await?;
     let n = match through_seq {
         Some(seq) => {
             sqlx::query("DELETE FROM audit_events WHERE chain = ? AND seq <= ?")
@@ -28,7 +32,13 @@ async fn guarded_delete(conn: &mut SqliteConnection, chain: &str, through_seq: O
         None => sqlx::query("DELETE FROM audit_events WHERE chain = ?").bind(chain).execute(&mut *conn).await?,
     }
     .rows_affected();
-    sqlx::query("UPDATE audit_guard SET purging = 0 WHERE id = 1").execute(&mut *conn).await?;
+    sqlx::query("UPDATE audit_guard SET purging = 0, chain = NULL, through_seq = NULL WHERE id = 1")
+        .execute(&mut *conn)
+        .await?;
+    if through_seq.is_none() {
+        // The whole chain went with its org; so does its head.
+        sqlx::query("DELETE FROM audit_heads WHERE chain = ?").bind(chain).execute(&mut *conn).await?;
+    }
     Ok(n)
 }
 
@@ -78,15 +88,19 @@ pub async fn purge_audit(state: &AppState) -> anyhow::Result<u64> {
 /// Emails each org's admins yesterday's activity and the chain's latest
 /// fingerprint. A copy outside the system means a rewritten log can be caught.
 pub async fn digest(state: &AppState) -> anyhow::Result<String> {
-    let orgs: Vec<(String, String)> = sqlx::query_as(
+    // Suspended orgs too: a suspension is exactly when someone might tidy the log.
+    let mut chains: Vec<(String, String)> = sqlx::query_as(
         "SELECT o.id, o.name FROM orgs o LEFT JOIN org_settings s ON s.org_id = o.id \
-         WHERE o.status = 'active' AND COALESCE(s.daily_digest, 1) = 1",
+         WHERE o.status IN ('active', 'suspended') AND COALESCE(s.daily_digest, 1) = 1",
     )
     .fetch_all(&state.db.r)
     .await?;
+    // The platform chain records sign-ins, admin changes, erasures and key
+    // rotations; its digest goes to the platform admins.
+    chains.push((PLATFORM.to_string(), "the platform".to_string()));
     let since = now_ms() - 86_400_000;
     let (mut sent, mut failed) = (0, 0);
-    for (org_id, name) in orgs {
+    for (org_id, name) in chains {
         let counts: Vec<(String, i64)> = sqlx::query_as(
             "SELECT action, COUNT(*) FROM audit_events WHERE chain = ? AND ts_ms >= ? GROUP BY action ORDER BY COUNT(*) DESC",
         )
@@ -102,23 +116,36 @@ pub async fn digest(state: &AppState) -> anyhow::Result<String> {
                 .bind(&org_id)
                 .fetch_one(&state.db.r)
                 .await?;
-        let admins: Vec<String> = sqlx::query_scalar(
-            "SELECT u.email FROM org_members m JOIN users u ON u.id = m.user_id \
-             WHERE m.org_id = ? AND m.role = 'admin' AND u.status = 'active'",
-        )
-        .bind(&org_id)
-        .fetch_all(&state.db.r)
-        .await?;
+        let admins: Vec<String> = if org_id == PLATFORM {
+            sqlx::query_scalar("SELECT email FROM users WHERE is_platform_admin = 1 AND status = 'active'")
+                .fetch_all(&state.db.r)
+                .await?
+        } else {
+            sqlx::query_scalar(
+                "SELECT u.email FROM org_members m JOIN users u ON u.id = m.user_id \
+                 WHERE m.org_id = ? AND m.role = 'admin' AND u.status = 'active'",
+            )
+            .bind(&org_id)
+            .fetch_all(&state.db.r)
+            .await?
+        };
+        let fp = audit::fingerprint(&mac);
         let mut body = format!("Activity in {name} on PublicServe over the last 24 hours:\n\n");
         for (action, n) in &counts {
             body.push_str(&format!("  {n:>6}  {action}\n"));
         }
         body.push_str(&format!(
-            "\nLatest audit event: number {seq}\nFingerprint: {}\n\n\
+            "\nLatest audit event: number {seq}\nFingerprint: {fp}\n\n\
              Keep this email. The fingerprint comes from a chain covering every earlier event, so if the \
-             audit log were ever rewritten, the event with this number would no longer match it.\n\
-             Org admins can turn these emails off in the organisation's settings.\n",
-            hex::encode(&mac[..16])
+             audit log were ever cut back or rewritten, event {seq} would be missing or no longer match it. \
+             Check it any time under \"Check a fingerprint\" on the audit log page, or with:\n\
+             publicserve audit-verify --expect {org_id}:{seq}:{fp}\n\n\
+             {}\n",
+            if org_id == PLATFORM {
+                "Sent to platform admins."
+            } else {
+                "Org admins can turn these emails off in the organisation's settings."
+            }
         ));
         // One bad address or a mail server hiccup shouldn't cost every other org its digest.
         for to in admins {

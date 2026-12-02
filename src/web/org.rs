@@ -423,6 +423,7 @@ async fn audit_page(
     }
     let rows = audit::page(&state.db.r, &org.id, q.before, 100).await?;
     let names = audit::target_names(&state.db.r, &rows).await?;
+    let checked = q.fingerprint_result(&state.db.r, &org.id).await?;
     let mut tx = state.db.w.begin().await?;
     audit::append(&mut tx, &state.keys, &user.actor(&client), Event::ok(&org.id, "audit.read")).await?;
     tx.commit().await?;
@@ -436,8 +437,10 @@ async fn audit_page(
             p.muted {
                 "Every event is chained to the one before it with an HMAC. "
                 a href={ "/o/" (org.slug) "/audit.jsonl" } { "Export as JSON Lines" }
-                " to keep a copy or verify it offline with " code { "publicserve audit-verify --file" } "."
+                " to keep a copy. Your platform operator can verify an export with "
+                code { "publicserve audit-verify --file" } ", which needs the instance's master key."
             }
+            (ui::fingerprint_check(&base, checked))
             (ui::audit_table(&rows, &names, &base))
         },
     ))

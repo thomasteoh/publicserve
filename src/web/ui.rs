@@ -84,15 +84,42 @@ pub fn fmt_bytes(n: i64) -> String {
 }
 
 /// Audit table with "older" paging. `base` is the page URL without a query.
+/// The "Check a fingerprint" form for an audit page, with the last result.
+pub fn fingerprint_check(base: &str, result: Option<(i64, bool)>) -> Markup {
+    html! {
+        details.card open[result.is_some()] {
+            summary { "Check a fingerprint" }
+            p.muted {
+                "The daily digest email gives the latest event's number and fingerprint. "
+                "Enter one from an old email: if the log has been cut back or rewritten since, it won't match."
+            }
+            form.inline method="get" action=(base) {
+                label { "Event number" input type="number" name="check_seq" min="1" required; }
+                label { "Fingerprint" input type="text" name="check_fp" required minlength="16" maxlength="64" autocomplete="off"; }
+                button.secondary type="submit" { "Check" }
+            }
+            @match result {
+                Some((seq, true)) => div.notice { "Event " (seq) " matches. The log holds the same history it did when that fingerprint was taken." },
+                Some((seq, false)) => div.notice.warn {
+                    "Event " (seq) " doesn't match or is missing. The log has been changed since that fingerprint was taken, "
+                    "or the number or fingerprint was copied wrongly. Check the email again, then tell your platform operator."
+                },
+                None => {},
+            }
+        }
+    }
+}
+
 pub fn audit_table(rows: &[Row], names: &std::collections::HashMap<String, String>, base: &str) -> Markup {
     html! {
         @if rows.is_empty() {
             p.muted { "No events." }
         } @else {
             div.scroll { table.audit {
-                tr { th { "Time" } th { "Actor" } th { "Action" } th { "Outcome" } th { "Target" } th { "Detail" } th { "IP" } }
+                tr { th { "No." } th { "Time" } th { "Actor" } th { "Action" } th { "Outcome" } th { "Target" } th { "Detail" } th { "IP" } }
                 @for r in rows {
                     tr {
+                        td.nowrap title={ "Fingerprint " (crate::audit::fingerprint(&r.mac)) } { (r.seq) }
                         td.nowrap { (fmt_time_ms(r.ts_ms)) }
                         td {
                             @if r.actor_type == "link" { span.badge { "share link" } " " }

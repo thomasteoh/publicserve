@@ -181,6 +181,19 @@ async fn security_headers(State(state): State<AppState>, req: Request<Body>, nex
 #[derive(Deserialize)]
 pub struct BeforeQuery {
     pub before: Option<i64>,
+    /// A fingerprint to check, from a digest email: event number and fingerprint.
+    pub check_seq: Option<i64>,
+    pub check_fp: Option<String>,
+}
+
+impl BeforeQuery {
+    /// Checks the fingerprint in the query, if there is one, against `chain`.
+    pub async fn fingerprint_result(&self, pool: &sqlx::SqlitePool, chain: &str) -> sqlx::Result<Option<(i64, bool)>> {
+        match (self.check_seq, self.check_fp.as_deref()) {
+            (Some(seq), Some(fp)) => Ok(Some((seq, crate::audit::check_fingerprint(pool, chain, seq, fp).await?))),
+            _ => Ok(None),
+        }
+    }
 }
 
 #[derive(Deserialize)]

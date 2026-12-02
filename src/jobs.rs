@@ -213,8 +213,15 @@ async fn housekeeping(state: &AppState) -> anyhow::Result<String> {
 
 async fn audit_verify(state: &AppState) -> anyhow::Result<String> {
     let reports = crate::audit::verify_db(&state.db.r, &state.keys).await?;
-    let broken: Vec<String> =
-        reports.iter().filter_map(|r| r.broken_at.map(|seq| format!("{} at seq {seq}", r.chain))).collect();
+    let broken: Vec<String> = reports
+        .iter()
+        .filter_map(|r| {
+            r.broken_at.map(|seq| match &r.problem {
+                Some(p) => format!("{} at seq {seq} ({p})", r.chain),
+                None => format!("{} at seq {seq}", r.chain),
+            })
+        })
+        .collect();
     if broken.is_empty() {
         Ok(format!("{} chains verified", reports.len()))
     } else {

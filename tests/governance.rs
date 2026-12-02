@@ -89,11 +89,11 @@ async fn rotation_keeps_tokens_links_content_and_history_working() {
     let link = page[start..].split('<').next().unwrap().to_string();
 
     // Wrong previous key: refused, nothing changes.
-    assert!(publicserve::rotate::rotate(&t.state.db, &[1u8; 32], &NEW_KEY).await.is_err());
-    let (from, to, orgs) = publicserve::rotate::rotate(&t.state.db, &[42u8; 32], &NEW_KEY).await.unwrap();
+    assert!(publicserve::rotate::rotate(&t.state.db, &[1u8; 32], &NEW_KEY, false).await.is_err());
+    let (from, to, orgs) = publicserve::rotate::rotate(&t.state.db, &[42u8; 32], &NEW_KEY, false).await.unwrap();
     assert_eq!((from, to, orgs), (1, 2, 1));
     // Rotating again from the old key fails: it isn't current any more.
-    assert!(publicserve::rotate::rotate(&t.state.db, &[42u8; 32], &[78u8; 32]).await.is_err());
+    assert!(publicserve::rotate::rotate(&t.state.db, &[42u8; 32], &[78u8; 32], false).await.is_err());
 
     let t = t.restart(|c| c.master_key = NEW_KEY).await;
     assert_eq!(t.state.keys.version, 2);
@@ -381,4 +381,135 @@ async fn only_one_process_holds_the_data_directory() {
     assert!(err.contains("Stop the server first"), "{err}");
     drop(held);
     assert!(publicserve::db::lock_data_dir(dir.path()).is_ok());
+}
+
+// --- Audit integrity (December 2026 review) ----------------------------------------------
+
+async fn org_id(t: &TestApp) -> String {
+    sqlx::query_scalar("SELECT id FROM orgs").fetch_one(&t.state.db.r).await.unwrap()
+}
+
+/// What someone with write access to the database, but not the key, could do:
+/// open the guard for a chain and delete from it.
+async fn tamper_delete(t: &TestApp, chain: &str, sql: &'static str) {
+    sqlx::query("UPDATE audit_guard SET purging = 1, chain = ?, through_seq = NULL WHERE id = 1")
+        .bind(chain)
+        .execute(&t.state.db.w)
+        .await
+        .unwrap();
+    sqlx::query(sql).bind(chain).execute(&t.state.db.w).await.unwrap();
+    sqlx::query("UPDATE audit_guard SET purging = 0, chain = NULL WHERE id = 1").execute(&t.state.db.w).await.unwrap();
+}
+
+fn broken<'a>(reports: &'a [audit::ChainReport], chain: &str) -> Option<&'a audit::ChainReport> {
+    reports.iter().find(|r| r.chain == chain && r.broken_at.is_some())
+}
+
+#[tokio::test]
+async fn cutting_a_chain_short_or_deleting_it_is_caught() {
+    let t = TestApp::new().await;
+    let _ = setup(&t).await;
+    let org = org_id(&t).await;
+    verify_all(&t).await;
+
+    tamper_delete(
+        &t,
+        &org,
+        "DELETE FROM audit_events WHERE chain = ?1 AND seq >= (SELECT MAX(seq) - 1 FROM audit_events WHERE chain = ?1)",
+    )
+    .await;
+    let reports = audit::verify_db(&t.state.db.r, &t.state.keys).await.unwrap();
+    let r = broken(&reports, &org).expect("truncation is caught");
+    assert!(r.problem.as_deref().unwrap().contains("head"), "{r:?}");
+
+    tamper_delete(&t, &org, "DELETE FROM audit_events WHERE chain = ?1").await;
+    let reports = audit::verify_db(&t.state.db.r, &t.state.keys).await.unwrap();
+    assert!(broken(&reports, &org).is_some(), "a whole missing chain is caught: {reports:?}");
+
+    // Deleting the head too still leaves an org with no chain.
+    sqlx::query("DELETE FROM audit_heads WHERE chain = ?").bind(&org).execute(&t.state.db.w).await.unwrap();
+    let reports = audit::verify_db(&t.state.db.r, &t.state.keys).await.unwrap();
+    assert!(broken(&reports, &org).is_some(), "{reports:?}");
+}
+
+#[tokio::test]
+async fn the_guard_only_opens_for_its_own_chain_and_fails_closed() {
+    let t = TestApp::new().await;
+    let _ = setup(&t).await;
+    let org = org_id(&t).await;
+    assert!(sqlx::query("DELETE FROM audit_events WHERE chain = ?").bind(&org).execute(&t.state.db.w).await.is_err());
+    sqlx::query("UPDATE audit_guard SET purging = 1, chain = 'platform' WHERE id = 1")
+        .execute(&t.state.db.w)
+        .await
+        .unwrap();
+    assert!(
+        sqlx::query("DELETE FROM audit_events WHERE chain = ?").bind(&org).execute(&t.state.db.w).await.is_err(),
+        "open for another chain is closed for this one"
+    );
+    sqlx::query("UPDATE audit_guard SET purging = 0, chain = NULL WHERE id = 1").execute(&t.state.db.w).await.unwrap();
+    assert!(sqlx::query("DELETE FROM audit_guard").execute(&t.state.db.w).await.is_err(), "the guard row stays");
+}
+
+#[tokio::test]
+async fn a_retired_key_cant_sign_after_its_successor() {
+    let t = TestApp::new().await;
+    let _ = setup(&t).await;
+    let org = org_id(&t).await;
+    publicserve::rotate::rotate(&t.state.db, &[42u8; 32], &NEW_KEY, false).await.unwrap();
+    let t = t.restart(|c| c.master_key = NEW_KEY).await;
+    let mut tx = t.state.db.w.begin().await.unwrap();
+    audit::append(&mut tx, &t.state.keys, &audit::Actor::system(), audit::Event::ok(&org, "org.renamed"))
+        .await
+        .unwrap();
+    // Someone holding the old key appends a forged event after the rotation.
+    let old = publicserve::crypto::Keys::new(&[42u8; 32], 1);
+    audit::append(&mut tx, &old, &audit::Actor::system(), audit::Event::ok(&org, "member.removed")).await.unwrap();
+    tx.commit().await.unwrap();
+    let reports = audit::verify_db(&t.state.db.r, &t.state.keys).await.unwrap();
+    let r = broken(&reports, &org).expect("forgery caught");
+    assert!(r.problem.as_deref().unwrap().contains("after version 2"), "{r:?}");
+}
+
+#[tokio::test]
+async fn rotation_checks_the_previous_key_even_with_no_orgs_and_can_revoke_old_tokens() {
+    let t = TestApp::new().await;
+    let _ = t.login(BOOTSTRAP).await;
+    let err = publicserve::rotate::rotate(&t.state.db, &[1u8; 32], &NEW_KEY, false).await.unwrap_err().to_string();
+    assert!(err.contains("isn't the current master key"), "{err}");
+    let reports = audit::verify_db(&t.state.db.r, &t.state.keys).await.unwrap();
+    assert!(reports.iter().all(|r| r.broken_at.is_none()), "nothing changed: {reports:?}");
+
+    let (_root, mut ada, _, _) = setup(&t).await;
+    let tok = token(&t, &mut ada).await;
+    publicserve::rotate::rotate(&t.state.db, &[42u8; 32], &NEW_KEY, true).await.unwrap();
+    let t = t.restart(|c| c.master_key = NEW_KEY).await;
+    assert_eq!(publish(&t, &tok, "q3", "<p>x</p>").await, StatusCode::UNAUTHORIZED, "revoked with the old key");
+    verify_all(&t).await;
+
+    // And the server won't start with the wrong key.
+    let wrong = publicserve::crypto::load_ring(&t.state.db.r, &[42u8; 32]).await;
+    assert!(wrong.is_err());
+}
+
+#[tokio::test]
+async fn digest_fingerprints_can_be_checked_later() {
+    let t = TestApp::new().await;
+    let (mut root, mut ada, _, _) = setup(&t).await;
+    publicserve::jobs::run(&t.state, "digest").await.unwrap();
+    let mail = t.last_mail_to("ada@acme.test").unwrap();
+    let expect = mail.body.lines().find(|l| l.contains("audit-verify --expect")).unwrap();
+    let spec = expect.rsplit(' ').next().unwrap();
+    let mut parts = spec.splitn(3, ':');
+    let (chain, seq, fp) = (parts.next().unwrap(), parts.next().unwrap(), parts.next().unwrap());
+    let seq: i64 = seq.parse().unwrap();
+    assert!(audit::check_fingerprint(&t.state.db.r, chain, seq, fp).await.unwrap());
+    let page = t.get(&mut ada, &format!("/o/acme/audit?check_seq={seq}&check_fp={fp}")).await.text();
+    assert!(page.contains("matches"), "org admins can check it themselves");
+    let platform = t.last_mail_to(BOOTSTRAP).unwrap();
+    assert!(platform.subject.contains("the platform"), "platform admins get the platform chain's digest");
+
+    tamper_delete(&t, chain, "DELETE FROM audit_events WHERE chain = ?1").await;
+    assert!(!audit::check_fingerprint(&t.state.db.r, chain, seq, fp).await.unwrap());
+    let page = t.get(&mut root, &format!("/admin/audit?check_seq=1&check_fp={fp}")).await.text();
+    assert!(page.contains("doesn't match"));
 }

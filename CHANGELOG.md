@@ -47,6 +47,14 @@ Fixes from the December 2026 security review. Migrations run on start-up; no con
 - At most four publishes run at once across uploads, the API and sources; others wait.
 - Text fields in upload forms are read up to their 4 KB limit instead of buffered in full first.
 
+### Audit log
+- Verification now catches a chain cut short (each chain's newest event is recorded as its head in the same transaction), an organisation whose chain is missing, and events signed with a retired key after its successor.
+- The daily digest also covers suspended organisations, and platform admins get one for the platform chain. Each gives the event number and fingerprint, and the audit page has a **Check a fingerprint** form; `audit-verify --expect CHAIN:SEQ:FINGERPRINT` does the same from the command line. The audit table shows event numbers.
+- The deletion guard names one chain and range, fails closed if its row is missing, and its row can't be deleted.
+- The instance records a fingerprint of its master key. The server won't start with a different key, and `rotate-keys` refuses a wrong previous key even before any organisation exists (it used to succeed and leave the platform chain unverifiable).
+- `rotate-keys --revoke-old`, for a key that may have been exposed, stops every API token and share link made under earlier keys.
+- Docs no longer say org admins can verify exports offline; that needs the master key.
+
 ### Erasure
 - Erasing someone also removes their authenticator, recovery codes and sign-in provider links, records the removal in each org's audit log, and the account can't be re-enabled. The migration removes these for accounts already erased.
 

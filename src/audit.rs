@@ -128,7 +128,15 @@ pub async fn append(conn: &mut SqliteConnection, keys: &Keys, actor: &Actor, ev:
     .bind(&detail)
     .bind(keys.version)
     .bind(prev)
-    .bind(mac)
+    .bind(&mac)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "INSERT INTO audit_heads (chain, seq, mac) VALUES (?, last_insert_rowid(), ?) \
+         ON CONFLICT (chain) DO UPDATE SET seq = excluded.seq, mac = excluded.mac",
+    )
+    .bind(ev.chain)
+    .bind(&mac)
     .execute(&mut *conn)
     .await?;
     Ok(())
@@ -183,15 +191,25 @@ impl Row {
 pub struct ChainReport {
     pub chain: String,
     pub events: u64,
-    /// Sequence number of the first event that failed, if any.
+    /// Sequence number of the first event that failed, if any. For a chain
+    /// that's missing or cut short, the sequence number it should reach.
     pub broken_at: Option<i64>,
+    /// What's wrong, when it isn't a bad MAC.
+    pub problem: Option<String>,
 }
 
-/// Verifies one chain's events, given in sequence order.
+impl ChainReport {
+    fn broken(chain: &str, events: u64, seq: i64, problem: Option<String>) -> Self {
+        ChainReport { chain: chain.into(), events, broken_at: Some(seq), problem }
+    }
+}
+
 /// Verifies one chain's events, given in sequence order. Each event is checked
-/// with the key version it was signed under. If retention has removed the start
-/// of the chain, the first remaining event must link to the MAC recorded by a
-/// signed `audit.checkpoint` event later in the same chain.
+/// with the key version it was signed under, and key versions may only rise
+/// along a chain, so a retired key can't sign events after its successor has.
+/// If retention has removed the start of the chain, the first remaining event
+/// must link to the MAC recorded by a signed `audit.checkpoint` event later in
+/// the same chain.
 pub fn verify_rows<'a>(ring: &KeyRing, chain: &str, rows: impl IntoIterator<Item = &'a Row>) -> ChainReport {
     let rows: Vec<&Row> = rows.into_iter().collect();
     let checkpoints: Vec<String> = rows
@@ -201,35 +219,109 @@ pub fn verify_rows<'a>(ring: &KeyRing, chain: &str, rows: impl IntoIterator<Item
         .collect();
     let mut prev: Vec<u8> = Vec::new();
     let mut events = 0;
+    let mut newest_key = i64::MIN;
     for (i, row) in rows.iter().enumerate() {
         events += 1;
+        if row.key_version < newest_key {
+            return ChainReport::broken(
+                chain,
+                events,
+                row.seq,
+                Some(format!("signed with key version {} after version {newest_key}", row.key_version)),
+            );
+        }
+        newest_key = row.key_version;
         let stored_prev = row.prev_mac.clone().unwrap_or_default();
         if i == 0 && !stored_prev.is_empty() && checkpoints.contains(&hex::encode(&stored_prev)) {
             prev = stored_prev.clone();
         }
         let Some(expected) = ring.audit_mac_for(row.key_version, &prev, &row.canonical_bytes()) else {
-            return ChainReport { chain: chain.into(), events, broken_at: Some(row.seq) };
+            return ChainReport::broken(
+                chain,
+                events,
+                row.seq,
+                Some(format!("unknown key version {}", row.key_version)),
+            );
         };
         if !ct_eq(&stored_prev, &prev) || !ct_eq(&expected, &row.mac) || row.chain != chain {
-            return ChainReport { chain: chain.into(), events, broken_at: Some(row.seq) };
+            return ChainReport::broken(chain, events, row.seq, None);
         }
         prev = row.mac.clone();
     }
-    ChainReport { chain: chain.into(), events, broken_at: None }
+    ChainReport { chain: chain.into(), events, broken_at: None, problem: None }
 }
 
+/// Verifies every chain in the database, plus what the rows alone can't show:
+/// each chain must end at its recorded head, every organisation must have a
+/// chain, and no recorded head may have lost its chain. A deleted
+/// organisation's chain and head go together, recorded in the platform chain.
+///
+/// Someone who can write to the database can still rewrite the heads along
+/// with the rows. The defence against that is a fingerprint held outside the
+/// system, such as the daily digest email, checked with `check_fingerprint`.
 pub async fn verify_db(pool: &sqlx::SqlitePool, keys: &KeyRing) -> sqlx::Result<Vec<ChainReport>> {
-    let chains: Vec<String> =
-        sqlx::query_scalar("SELECT DISTINCT chain FROM audit_events ORDER BY chain").fetch_all(pool).await?;
+    let chains: Vec<String> = sqlx::query_scalar(
+        "SELECT chain FROM audit_events UNION SELECT chain FROM audit_heads UNION SELECT id FROM orgs ORDER BY 1",
+    )
+    .fetch_all(pool)
+    .await?;
     let mut out = Vec::new();
     for chain in chains {
         let rows: Vec<Row> = sqlx::query_as("SELECT * FROM audit_events WHERE chain = ? ORDER BY seq")
             .bind(&chain)
             .fetch_all(pool)
             .await?;
-        out.push(verify_rows(keys, &chain, &rows));
+        let head: Option<(i64, Vec<u8>)> = sqlx::query_as("SELECT seq, mac FROM audit_heads WHERE chain = ?")
+            .bind(&chain)
+            .fetch_optional(pool)
+            .await?;
+        let mut report = verify_rows(keys, &chain, &rows);
+        if report.broken_at.is_none() {
+            let last = rows.last();
+            report = match (head, last) {
+                (None, _) => ChainReport::broken(&chain, report.events, 0, Some("no recorded head".into())),
+                (Some((seq, _)), None) => {
+                    ChainReport::broken(&chain, 0, seq, Some(format!("every event is missing, through seq {seq}")))
+                }
+                (Some((seq, mac)), Some(last)) if last.seq != seq || !ct_eq(&mac, &last.mac) => ChainReport::broken(
+                    &chain,
+                    report.events,
+                    seq,
+                    Some(format!("ends at seq {} but its head is seq {seq}", last.seq)),
+                ),
+                _ => report,
+            };
+        }
+        out.push(report);
     }
     Ok(out)
+}
+
+/// Whether a chain still holds the event a fingerprint was taken from. The
+/// fingerprint is the start of that event's MAC, in hex, as the digest email
+/// and the audit page show it. False if the event is gone or doesn't match:
+/// the log has been cut back or rewritten since.
+pub async fn check_fingerprint(
+    pool: &sqlx::SqlitePool,
+    chain: &str,
+    seq: i64,
+    fingerprint: &str,
+) -> sqlx::Result<bool> {
+    let fingerprint = fingerprint.trim().to_ascii_lowercase();
+    if fingerprint.len() < 16 {
+        return Ok(false);
+    }
+    let mac: Option<Vec<u8>> = sqlx::query_scalar("SELECT mac FROM audit_events WHERE chain = ? AND seq = ?")
+        .bind(chain)
+        .bind(seq)
+        .fetch_optional(pool)
+        .await?;
+    Ok(mac.is_some_and(|m| hex::encode(m).starts_with(&fingerprint)))
+}
+
+/// The fingerprint shown for an event: the first 16 bytes of its MAC, in hex.
+pub fn fingerprint(mac: &[u8]) -> String {
+    hex::encode(&mac[..mac.len().min(16)])
 }
 
 pub async fn page(pool: &sqlx::SqlitePool, chain: &str, before_seq: Option<i64>, limit: i64) -> sqlx::Result<Vec<Row>> {

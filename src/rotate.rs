@@ -8,16 +8,33 @@ use crate::db::Db;
 
 /// Moves the instance to a new master key in one transaction: rewraps every org
 /// data key, keeps the old version's audit and token keys (wrapped under the new
-/// key) so old signatures still verify, and bumps the key version. Returns
-/// (old version, new version, orgs rewrapped).
-pub async fn rotate(db: &Db, old_master: &[u8; 32], new_master: &[u8; 32]) -> anyhow::Result<(i64, i64, usize)> {
+/// key) so old signatures still verify, and bumps the key version. With
+/// `revoke_old`, for a key that may have been exposed, API tokens and share
+/// links made under any earlier key stop working. Returns (old version, new
+/// version, orgs rewrapped).
+pub async fn rotate(
+    db: &Db,
+    old_master: &[u8; 32],
+    new_master: &[u8; 32],
+    revoke_old: bool,
+) -> anyhow::Result<(i64, i64, usize)> {
     if new_master == old_master {
         bail!("the new and previous keys are the same");
     }
     let mut tx = db.w.begin().await?;
-    let version: i64 = sqlx::query_scalar("SELECT key_version FROM instance WHERE id = 1").fetch_one(&mut *tx).await?;
+    let (version, check): (i64, Option<Vec<u8>>) =
+        sqlx::query_as("SELECT key_version, key_check FROM instance WHERE id = 1").fetch_one(&mut *tx).await?;
     let old = Keys::new(old_master, version);
     let new = Keys::new(new_master, version + 1);
+    // Checked against the fingerprint the server recorded, so a wrong previous key
+    // is caught even before any organisation key exists to test it on.
+    match check {
+        Some(c) if !crate::crypto::ct_eq(&c, &old.key_check()) => {
+            bail!("PUBLICSERVE_MASTER_KEY_PREVIOUS isn't the current master key. Nothing was changed.")
+        }
+        Some(_) => {}
+        None => bail!("start the server once with the current key before rotating, so it can record which key that is"),
+    }
 
     // Every org key must unwrap with the previous key, or this isn't the current key.
     let orgs: Vec<(String, Vec<u8>)> = sqlx::query_as("SELECT id, dek_wrapped FROM orgs").fetch_all(&mut *tx).await?;
@@ -69,13 +86,35 @@ pub async fn rotate(db: &Db, old_master: &[u8; 32], new_master: &[u8; 32]) -> an
             .execute(&mut *tx)
             .await?;
     }
-    sqlx::query("UPDATE instance SET key_version = ? WHERE id = 1").bind(new.version).execute(&mut *tx).await?;
+    sqlx::query("UPDATE instance SET key_version = ?, key_check = ? WHERE id = 1")
+        .bind(new.version)
+        .bind(new.key_check())
+        .execute(&mut *tx)
+        .await?;
+    let (mut tokens, mut links) = (0, 0);
+    if revoke_old {
+        let t = crate::db::now();
+        sqlx::query("UPDATE retired_keys SET accept_tokens = 0").execute(&mut *tx).await?;
+        tokens = sqlx::query("UPDATE api_tokens SET revoked_at = ? WHERE key_version < ? AND revoked_at IS NULL")
+            .bind(t)
+            .bind(new.version)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        links = sqlx::query("UPDATE share_links SET revoked_at = ? WHERE key_version < ? AND revoked_at IS NULL")
+            .bind(t)
+            .bind(new.version)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+    }
     audit::append(
         &mut tx,
         &new,
         &audit::Actor::system(),
         audit::Event::ok(audit::PLATFORM, "platform.keys_rotated").detail(serde_json::json!({
             "from": version, "to": new.version, "orgs": orgs.len(),
+            "revoke_old": revoke_old, "tokens_revoked": tokens, "links_revoked": links,
         })),
     )
     .await?;

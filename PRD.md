@@ -309,11 +309,13 @@ mac = HMAC-SHA256(audit_key, prev_mac || canonical_json(event))
 
 `prev_mac` is the previous event's MAC in the same chain. SQLite serialises writers, so there's no chain-head contention to engineer around.
 
-SQLite triggers abort any `UPDATE` or `DELETE` on the audit table. Retention removes old events only through a guarded path that first writes a signed `audit.checkpoint` recording the last removed MAC, so verification restarts cleanly from it. Retention is per org: at least 90 days, two years by default, or forever.
+SQLite triggers abort any `UPDATE` or `DELETE` on the audit table. Retention removes old events only through a guarded path, scoped to one chain and sequence range, that first writes a signed `audit.checkpoint` recording the last removed MAC, so verification restarts cleanly from it. The guard fails closed if its row is missing, and the row can't be deleted. Retention is per org: at least 90 days, two years by default, or forever.
 
-`publicserve audit verify` walks every chain and reports the first break. The org audit page exports JSON Lines with MACs included; `publicserve audit verify --file export.jsonl --key-file ...` checks an export offline.
+`audit_heads` holds each chain's newest seq and MAC, updated in the append's transaction. `publicserve audit-verify` walks every chain and reports the first break, and also checks that each chain ends at its head, that every org has a chain, that no head has lost its chain, and that key versions never go backwards along a chain. The org audit page exports JSON Lines with MACs included; `publicserve audit-verify --file export.jsonl` checks an export with the instance's master key from the environment.
 
-What it proves: nobody edited or removed events without the audit key. What it doesn't: someone holding both the database and the master key can rewrite history and re-chain it. A daily digest emails org admins the latest event's fingerprint, so a rewrite has to beat copies the attacker doesn't control.
+What it proves: no event within the chain was edited, reordered or removed from the middle without the audit key, and no retired key signed after its successor. What it doesn't: someone who can write the database can cut the newest events off and move the head back, and someone holding the database and the master key can rewrite history entirely. The defence for both is a copy elsewhere: the daily digest emails each org's admins, and platform admins for the platform chain, the latest event's number and fingerprint (first 16 bytes of its MAC). The audit page's "Check a fingerprint" form and `publicserve audit-verify --expect CHAIN:SEQ:FINGERPRINT` confirm the log still holds that event. Verification proves history up to the newest fingerprint held outside the system.
+
+The instance stores `key_check`, a MAC of a fixed string under the current audit key. The server refuses to start with a master key that doesn't match it, and `rotate-keys` refuses a previous key that doesn't. `rotate-keys --revoke-old` marks every retired version's token key as no longer accepted and revokes tokens and links made under them; their audit keys stay, so history still verifies.
 
 ### 9.3 Access to the log
 

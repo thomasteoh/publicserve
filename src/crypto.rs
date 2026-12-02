@@ -145,7 +145,28 @@ pub struct RetiredKeys {
 #[derive(Clone)]
 pub struct KeyRing {
     pub current: Keys,
-    retired: std::collections::HashMap<i64, RetiredKeys>,
+    /// Retired versions' keys, and whether tokens and links made under them still work.
+    retired: std::collections::HashMap<i64, (RetiredKeys, bool)>,
+}
+
+/// A `retired_keys` row: version, wrapped audit key, wrapped token key, and
+/// whether tokens and links made under that version are still accepted.
+pub type RetiredRow = (i64, Vec<u8>, Vec<u8>, bool);
+
+/// Loads the key ring for the database's current key version. Refuses a master
+/// key that doesn't match the one the instance recorded (`instance.key_check`).
+pub async fn load_ring(pool: &sqlx::SqlitePool, master: &[u8; 32]) -> anyhow::Result<KeyRing> {
+    let (version, check): (i64, Option<Vec<u8>>) =
+        sqlx::query_as("SELECT key_version, key_check FROM instance WHERE id = 1").fetch_one(pool).await?;
+    let retired: Vec<RetiredRow> =
+        sqlx::query_as("SELECT version, audit_key_wrapped, token_key_wrapped, accept_tokens FROM retired_keys")
+            .fetch_all(pool)
+            .await?;
+    let ring = KeyRing::load(master, version, &retired)?;
+    if check.is_some_and(|c| !ct_eq(&c, &ring.key_check())) {
+        bail!("PUBLICSERVE_MASTER_KEY isn't this instance's master key");
+    }
+    Ok(ring)
 }
 
 fn mac_with(key: &[u8; 32], parts: &[&[u8]]) -> Vec<u8> {
@@ -164,6 +185,12 @@ impl Keys {
 
     pub fn open_mfa(&self, user_id: &str, sealed: &[u8]) -> anyhow::Result<Vec<u8>> {
         open_blob(&self.mfa, &format!("mfa:{user_id}"), sealed)
+    }
+
+    /// A fingerprint of this version's keys, stored so a wrong master key is
+    /// caught before anything is signed or wrapped with it.
+    pub fn key_check(&self) -> Vec<u8> {
+        mac_with(&self.audit, &[b"publicserve key check v1"])
     }
 
     pub fn retire(&self) -> RetiredKeys {
@@ -193,15 +220,14 @@ impl Keys {
 }
 
 impl KeyRing {
-    /// `retired` holds (version, wrapped audit key, wrapped token key) rows.
-    pub fn load(current: &[u8; 32], version: i64, retired: &[(i64, Vec<u8>, Vec<u8>)]) -> anyhow::Result<Self> {
+    pub fn load(current: &[u8; 32], version: i64, retired: &[RetiredRow]) -> anyhow::Result<Self> {
         let current = Keys::new(current, version);
         let mut map = std::collections::HashMap::new();
-        for (v, a, t) in retired {
+        for (v, a, t, accept) in retired {
             let r = current.unwrap_retired(*v, a, t).map_err(|_| {
                 anyhow!("retired key {v} won't unwrap. Is PUBLICSERVE_MASTER_KEY the current master key?")
             })?;
-            map.insert(*v, r);
+            map.insert(*v, (r, *accept));
         }
         Ok(KeyRing { current, retired: map })
     }
@@ -214,14 +240,15 @@ impl KeyRing {
         if version == self.current.version {
             return Some(self.current.audit_mac(prev, body));
         }
-        self.retired.get(&version).map(|r| mac_with(&r.audit, &[prev, body]))
+        self.retired.get(&version).map(|(r, _)| mac_with(&r.audit, &[prev, body]))
     }
 
     pub fn token_mac_for(&self, version: i64, secret: &str) -> Option<Vec<u8>> {
         if version == self.current.version {
             return Some(self.current.token_mac(secret));
         }
-        self.retired.get(&version).map(|r| mac_with(&r.token, &[secret.as_bytes()]))
+        // After a rotation for an exposed key, old tokens and links stop working.
+        self.retired.get(&version).filter(|(_, accept)| *accept).map(|(r, _)| mac_with(&r.token, &[secret.as_bytes()]))
     }
 }
 
@@ -384,12 +411,15 @@ mod tests {
         let v1 = Keys::new(&[1u8; 32], 1);
         let v2 = Keys::new(&[2u8; 32], 2);
         let (a, t) = v2.wrap_retired(1, &v1.retire());
-        let ring = KeyRing::load(&[2u8; 32], 2, &[(1, a.clone(), t.clone())]).unwrap();
+        let ring = KeyRing::load(&[2u8; 32], 2, &[(1, a.clone(), t.clone(), true)]).unwrap();
         assert_eq!(ring.audit_mac_for(1, b"p", b"b").unwrap(), v1.audit_mac(b"p", b"b"));
         assert_eq!(ring.token_mac_for(1, "s").unwrap(), v1.token_mac("s"));
         assert_eq!(ring.token_mac_for(2, "s").unwrap(), v2.token_mac("s"));
         assert!(ring.token_mac_for(3, "s").is_none());
-        assert!(KeyRing::load(&[9u8; 32], 2, &[(1, a, t)]).is_err(), "wrong master key is refused");
+        let revoked = KeyRing::load(&[2u8; 32], 2, &[(1, a.clone(), t.clone(), false)]).unwrap();
+        assert!(revoked.token_mac_for(1, "s").is_none(), "revoked versions sign no tokens");
+        assert!(revoked.audit_mac_for(1, b"p", b"b").is_some(), "but history still verifies");
+        assert!(KeyRing::load(&[9u8; 32], 2, &[(1, a, t, true)]).is_err(), "wrong master key is refused");
         let w = v1.new_wrapped_dek("org");
         let rw = v2.rewrap_dek(&v1, "org", &w).unwrap();
         assert!(v2.unwrap_dek("org", &rw).is_ok());

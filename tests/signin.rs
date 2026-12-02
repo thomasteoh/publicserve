@@ -161,7 +161,7 @@ async fn rotation_reseals_authenticator_secrets() {
     let secret = secret_from(&t.get(&mut bob, "/account/mfa").await.text());
     let csrf = t.csrf(&mut bob).await;
     t.post(&mut bob, "/auth/mfa/enroll", &[("_csrf", &csrf), ("code", &code(&secret, 0))]).await;
-    publicserve::rotate::rotate(&t.state.db, &[42u8; 32], &[43u8; 32]).await.unwrap();
+    publicserve::rotate::rotate(&t.state.db, &[42u8; 32], &[43u8; 32], false).await.unwrap();
     let t = t.restart(|c| c.master_key = [43u8; 32]).await;
     let mut again = t.login("bob@acme.test").await;
     let page = t.get(&mut again, "/auth/mfa").await.text();

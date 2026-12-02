@@ -39,7 +39,7 @@
       <li><strong>Only the people you choose can open a report.</strong> Access is checked every time a page or file loads, so removing someone takes effect immediately.</li>
       <li><strong>A report can't harm the person reading it.</strong> Reports run in a sandbox: their charts work, but they can't see the reader's login, and the ordinary ways of sending data elsewhere are blocked. The one channel browsers don't yet let a site close is described below.</li>
       <li><strong>Whoever runs the server can't read your reports.</strong> Files are encrypted with a separate key for each organisation, and the server's administrator can't see inside organisations.</li>
-      <li><strong>The access record shows if it's been tampered with.</strong> Every event is chained to the one before, and the chain can be checked offline.</li>
+      <li><strong>The access record shows if it's been tampered with.</strong> Every event is chained to the one before, and a daily emailed fingerprint lets an organisation check later that its history hasn't been cut back or rewritten.</li>
       <li><strong>Your data stays where you put it.</strong> PublicServe runs on your infrastructure and talks only to the email server you give it.</li>
     </ul>
     <p>The rest of this page is the detail, for security reviewers.</p>
@@ -104,13 +104,14 @@
     </ul>
 
     <h2>The audit log is tamper-evident</h2>
-    <p>Each organisation has its own chain of events, and the platform has one. Every event's HMAC covers the previous event's HMAC and the event itself. Events are written in the same transaction as the change they describe, so a change can't happen without its record. Database triggers refuse updates and deletes on the audit table.</p>
-    <p><code>publicserve audit-verify</code> walks every chain and reports the first break. Org admins and auditors can export their chain as JSON Lines and verify it offline. Reading and exporting the log are themselves audit events.</p>
+    <p>Each organisation has its own chain of events, and the platform has one. Every event's HMAC covers the previous event's HMAC and the event itself. Events are written in the same transaction as the change they describe, so a change can't happen without its record. Database triggers refuse updates and deletes on the audit table, except the retention job's, which can only open the table for one chain at a time.</p>
+    <p><code>publicserve audit-verify</code> walks every chain and reports the first break. It also checks that each chain ends at its recorded head, that every organisation still has a chain, and that key versions only move forward along a chain, so a retired key can't sign events after its successor. Org admins and auditors can export their chain as JSON Lines; verifying an export needs the instance's master key, so it's a job for the operator. Reading and exporting the log are themselves audit events.</p>
+    <p>The chain on its own can't stop someone who can write to the database from deleting the newest events and adjusting the records around them. What catches that is a copy held elsewhere. Every day with activity, org admins get an email with the latest event's number and fingerprint, and platform admins get the same for the platform's chain. Entering an old number and fingerprint under <strong>Check a fingerprint</strong> on the audit page, or running <code>publicserve audit-verify --expect</code>, shows whether the log still holds that event unchanged.</p>
 
     <h2>Retention, rotation and deletion</h2>
     <ul>
       <li><strong>Audit retention</strong> is set per organisation: at least 90 days, two years by default, or forever. Old events can only be removed by the retention job, which first appends a signed checkpoint naming the last event it removes, so the remaining log still verifies. Keeping less history is recorded as a high-severity change.</li>
-      <li><strong>Key rotation</strong> replaces the master key in one transaction. Organisation keys are rewrapped, and earlier versions' signing keys are kept in the database under the new key, so tokens, links and the full audit history keep verifying.</li>
+      <li><strong>Key rotation</strong> replaces the master key in one transaction. Organisation keys are rewrapped, and earlier versions' signing keys are kept in the database under the new key, so tokens, links and the full audit history keep verifying. If the old key may have been exposed, <code>rotate-keys --revoke-old</code> also stops every token and link made under it. The instance records a fingerprint of its master key, so the server won't start with the wrong one and rotation won't accept a wrong previous key.</li>
       <li><strong>Deleting an organisation</strong> waits 14 days, during which its admins are warned and can export the audit log. Then its reports, encryption key and audit log are removed. With the key gone, backups of its files can't be decrypted.</li>
       <li><strong>Erasing a person</strong> removes their email, name, memberships, shares and sessions. Records of their past actions stay until retention removes them, which both the Australian Privacy Principles and the GDPR allow for records kept to show what happened.</li>
     </ul>
@@ -122,7 +123,7 @@
     <ul>
       <li><strong>Anyone who can read a report can copy it.</strong> Save as, view source, screenshots and photographs all work. No product setting changes that.</li>
       <li><strong>Email account takeover,</strong> for people without two-step sign-in. Whoever controls their mailbox can sign in as them. Two-step sign-in closes this, and organisations can require it for admins.</li>
-      <li><strong>Someone holding both the database and the master key</strong> can rewrite the audit log and re-chain it. The chain proves nothing was changed without the key. The daily digest narrows this: org admins get an emailed fingerprint of the latest event each day, so a rewrite has to get past copies the attacker doesn't control.</li>
+      <li><strong>Someone holding both the database and the master key</strong> can rewrite the audit log and re-chain it. Someone with only the database can cut the newest events off. Either way, the daily digest is the check: an emailed fingerprint of the latest event, so a rewrite has to get past copies the attacker doesn't control. Verification proves history up to the newest fingerprint you hold, not beyond it.</li>
       <li><strong>Browser sandbox bugs</strong>, unless you use a separate content domain. Without one, the iframe sandbox is the only barrier between report code and the app's origin.</li>
       <li><strong>Reports that need localStorage or cookies</strong> break under the sandbox, because those APIs throw instead of failing quietly. PublicServe warns at upload when a report's script mentions them.</li>
     </ul>

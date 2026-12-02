@@ -145,7 +145,7 @@ PUBLICSERVE_OIDC_GOOGLE_CLIENT_SECRET_FILE=/run/secrets/google_secret</pre>
   <li>Run <code>publicserve rotate-keys</code> with <code>PUBLICSERVE_MASTER_KEY</code> set to the new key and <code>PUBLICSERVE_MASTER_KEY_PREVIOUS</code> set to the current one.</li>
   <li>Start PublicServe with the new key. The previous key isn't needed any more.</li>
 </ol>
-<p>The command works in one transaction. It rewraps every organisation's key, reseals everyone's authenticator-app secrets, and keeps the old key version's signing keys inside the database, wrapped under the new key. API tokens, share links and the whole audit history keep working and keep verifying. Report files aren't re-encrypted: their keys are random per organisation and are now wrapped only under the new master key. Rotation protects everything from then on, but if an old key and a copy of the database were both exposed, treat the content in that copy as exposed. Readers with a report open need to reload it. If <code>PUBLICSERVE_MASTER_KEY_PREVIOUS</code> isn't the current key, nothing changes and the command says so.</p>
+<p>The command works in one transaction. It rewraps every organisation's key, reseals everyone's authenticator-app secrets, and keeps the old key version's signing keys inside the database, wrapped under the new key. API tokens, share links and the whole audit history keep working and keep verifying. Report files aren't re-encrypted: their keys are random per organisation and are now wrapped only under the new master key. Rotation protects everything from then on, but if an old key and a copy of the database were both exposed, treat the content in that copy as exposed. Readers with a report open need to reload it. If <code>PUBLICSERVE_MASTER_KEY_PREVIOUS</code> isn't the current key, nothing changes and the command says so. If the old key may have been exposed, add <code>--revoke-old</code>: every API token and share link made under it or an earlier key stops working, and their owners need new ones. The audit history still verifies.</p>
 
 <h2>Health, logs and jobs</h2>
 <ul>
@@ -161,4 +161,8 @@ PUBLICSERVE_OIDC_GOOGLE_CLIENT_SECRET_FILE=/run/secrets/google_secret</pre>
 <pre>docker compose exec publicserve publicserve audit-verify
 <span class="c"># ok      platform (412 events)</span>
 <span class="c"># ok      01M8H3... (2210 events)</span></pre>
-<p>An org's exported log verifies offline with the same command and <code>--file export.jsonl</code>, given the master key.</p>
+<p>It also checks that each chain ends where its recorded head says, that every organisation has a chain, and that no retired key signed events after its successor. An org's exported log verifies with the same command and <code>--file export.jsonl</code>, given the master key in the environment.</p>
+<p>The daily digest emails give a chain, an event number and a fingerprint. To confirm the log still holds that event unchanged:</p>
+<pre>docker compose exec publicserve publicserve audit-verify --expect 01M8H3...:2210:9f1c2a...
+<span class="c"># ok      01M8H3... still holds event 2210 with that fingerprint</span></pre>
+<p>Org admins can do the same check themselves on their audit page. Keep the digest emails: they're what catches a log cut back by someone with access to the database.</p>

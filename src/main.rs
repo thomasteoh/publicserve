@@ -34,6 +34,10 @@ enum Cmd {
     AuditVerify {
         #[arg(long)]
         file: Option<PathBuf>,
+        /// CHAIN:SEQ:FINGERPRINT from a digest email. The database must still hold
+        /// that event with that fingerprint. Repeatable.
+        #[arg(long)]
+        expect: Vec<String>,
     },
     /// Write a consistent snapshot of the database to PATH.
     Backup { path: PathBuf },
@@ -45,7 +49,12 @@ enum Cmd {
     },
     /// Move to a new master key. Set PUBLICSERVE_MASTER_KEY to the new key and
     /// PUBLICSERVE_MASTER_KEY_PREVIOUS to the current one, with the server stopped.
-    RotateKeys,
+    RotateKeys {
+        /// The old key may have been exposed: stop every API token and share link
+        /// made under it or any earlier key. Audit history still verifies.
+        #[arg(long)]
+        revoke_old: bool,
+    },
     /// Make EMAIL a platform admin, creating the account if needed. For when no
     /// platform admin can sign in; the bootstrap email only works once.
     AddPlatformAdmin { email: String },
@@ -60,10 +69,10 @@ async fn main() -> anyhow::Result<()> {
             println!("{}", base64::engine::general_purpose::STANDARD.encode(random_bytes::<32>()));
             Ok(())
         }
-        Cmd::AuditVerify { file } => audit_verify(file).await,
+        Cmd::AuditVerify { file, expect } => audit_verify(file, expect).await,
         Cmd::Backup { path } => backup(path).await,
         Cmd::StoreMigrate { to } => store_migrate(&to).await,
-        Cmd::RotateKeys => rotate_keys().await,
+        Cmd::RotateKeys { revoke_old } => rotate_keys(revoke_old).await,
         Cmd::AddPlatformAdmin { email } => {
             // Safe alongside a running server: one transaction, and SQLite serialises writers.
             let db = db::open_existing(&data_dir(), true).await?;
@@ -152,15 +161,27 @@ fn data_dir() -> PathBuf {
 /// The full key ring, using the database for the key version and retired keys.
 async fn ring_from_db(db: &db::Db) -> anyhow::Result<KeyRing> {
     let master = master_from_env("PUBLICSERVE_MASTER_KEY")?.context("PUBLICSERVE_MASTER_KEY (or _FILE) is required")?;
-    let version: i64 = sqlx::query_scalar("SELECT key_version FROM instance WHERE id = 1").fetch_one(&db.r).await?;
-    let retired: Vec<(i64, Vec<u8>, Vec<u8>)> =
-        sqlx::query_as("SELECT version, audit_key_wrapped, token_key_wrapped FROM retired_keys")
-            .fetch_all(&db.r)
-            .await?;
-    KeyRing::load(&master, version, &retired)
+    publicserve::crypto::load_ring(&db.r, &master).await
 }
 
-async fn audit_verify(file: Option<PathBuf>) -> anyhow::Result<()> {
+async fn audit_verify(file: Option<PathBuf>, expect: Vec<String>) -> anyhow::Result<()> {
+    let mut broken = false;
+    if !expect.is_empty() {
+        let db = db::open_existing(&data_dir(), false).await?;
+        for e in &expect {
+            let mut parts = e.splitn(3, ':');
+            let (Some(chain), Some(seq), Some(fp)) = (parts.next(), parts.next(), parts.next()) else {
+                bail!("--expect takes CHAIN:SEQ:FINGERPRINT, as printed in the digest email");
+            };
+            let seq: i64 = seq.parse().context("the event number isn't a number")?;
+            if audit::check_fingerprint(&db.r, chain, seq, fp).await? {
+                println!("ok      {chain} still holds event {seq} with that fingerprint");
+            } else {
+                broken = true;
+                println!("BROKEN  {chain} event {seq} is missing or doesn't match: the log changed since that digest");
+            }
+        }
+    }
     let reports = match file {
         Some(path) => {
             let f = std::fs::File::open(&path).with_context(|| format!("opening {}", path.display()))?;
@@ -201,13 +222,15 @@ async fn audit_verify(file: Option<PathBuf>) -> anyhow::Result<()> {
     if reports.iter().all(|r| r.events == 0) {
         bail!("nothing to verify: no audit events found");
     }
-    let mut broken = false;
     for r in &reports {
         match r.broken_at {
             None => println!("ok      {} ({} events)", r.chain, r.events),
             Some(seq) => {
                 broken = true;
-                println!("BROKEN  {} at seq {seq}", r.chain);
+                match &r.problem {
+                    Some(p) => println!("BROKEN  {} at seq {seq}: {p}", r.chain),
+                    None => println!("BROKEN  {} at seq {seq}", r.chain),
+                }
             }
         }
     }
@@ -251,19 +274,23 @@ async fn store_migrate(to: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn rotate_keys() -> anyhow::Result<()> {
+async fn rotate_keys(revoke_old: bool) -> anyhow::Result<()> {
     let new_master = master_from_env("PUBLICSERVE_MASTER_KEY")?.context("set PUBLICSERVE_MASTER_KEY to the new key")?;
     let old_master = master_from_env("PUBLICSERVE_MASTER_KEY_PREVIOUS")?
         .context("set PUBLICSERVE_MASTER_KEY_PREVIOUS to the current key")?;
     let _lock = db::lock_data_dir(&data_dir())?;
     let db = db::open_existing(&data_dir(), true).await?;
-    let (from, to, orgs) = publicserve::rotate::rotate(&db, &old_master, &new_master).await?;
+    let (from, to, orgs) = publicserve::rotate::rotate(&db, &old_master, &new_master, revoke_old).await?;
     println!("rotated from key version {from} to {to} and rewrapped {orgs} organisation keys.");
     println!(
         "start the server with the new PUBLICSERVE_MASTER_KEY. PUBLICSERVE_MASTER_KEY_PREVIOUS is no longer needed."
     );
-    println!(
-        "tokens, share links and audit history made under earlier keys keep working. Open report tabs need a reload."
-    );
+    if revoke_old {
+        println!("API tokens and share links made under earlier keys no longer work. Audit history still verifies.");
+    } else {
+        println!(
+            "tokens, share links and audit history made under earlier keys keep working. Open report tabs need a reload."
+        );
+    }
     Ok(())
 }

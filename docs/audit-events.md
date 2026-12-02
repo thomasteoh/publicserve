@@ -61,7 +61,7 @@ Chain `platform` holds sign-in and platform admin events. Each organisation has 
 | `org.deletion_scheduled`, `org.deletion_cancelled` | org | org | `delete_after` |
 | `platform.org_deletion_scheduled`, `platform.org_deletion_cancelled` | platform | org | `delete_after` |
 | `platform.org_deleted` | platform | org | `slug`, `name`, `versions`, `audit_events`. The org's own chain is removed with it |
-| `platform.keys_rotated` | platform | | `from`, `to`, `orgs`. Signed with the new key |
+| `platform.keys_rotated` | platform | | `from`, `to`, `orgs`, `revoke_old`, `tokens_revoked`, `links_revoked`. Signed with the new key |
 | `space.retention_changed` | org | space | `keep_versions`, `keep_days` |
 | `user.data_exported` | platform | user | |
 | `user.erased` | platform | user | The actor is the person themselves or a platform admin |

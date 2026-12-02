@@ -22,12 +22,12 @@ pub struct AppState {
 
 impl AppState {
     pub async fn new(cfg: Config, db: Db, mailer: Mailer) -> anyhow::Result<Self> {
-        let version: i64 = sqlx::query_scalar("SELECT key_version FROM instance WHERE id = 1").fetch_one(&db.r).await?;
-        let retired: Vec<(i64, Vec<u8>, Vec<u8>)> =
-            sqlx::query_as("SELECT version, audit_key_wrapped, token_key_wrapped FROM retired_keys")
-                .fetch_all(&db.r)
-                .await?;
-        let keys = KeyRing::load(&cfg.master_key, version, &retired)?;
+        let keys = crate::crypto::load_ring(&db.r, &cfg.master_key).await?;
+        // The first start records which master key this instance uses.
+        sqlx::query("UPDATE instance SET key_check = ? WHERE id = 1 AND key_check IS NULL")
+            .bind(keys.key_check())
+            .execute(&db.w)
+            .await?;
         let tmp = cfg.data_dir.join("tmp");
         let store = match &cfg.store_url {
             Some(url) => Store::from_url(url, tmp)?,
