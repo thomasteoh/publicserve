@@ -3,7 +3,7 @@
 //! that can switch off zip-bomb protection is an attack surface.
 
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
@@ -123,8 +123,53 @@ pub fn prepare(
     Ok(Prepared { files, entrypoint, warnings, _workdir: workdir })
 }
 
+/// Largest central directory accepted: room for every allowed entry with a
+/// long name, and far short of what a hostile directory needs to exhaust memory.
+const MAX_CENTRAL_DIR: u64 = 8 * 1024 * 1024;
+
+/// Reads the zip's end-of-central-directory record (and the zip64 one if
+/// present) and refuses archives that claim too many entries or too large a
+/// directory, before the zip library reads the directory into memory.
+fn precheck_zip(f: &mut File, size: u64) -> Result<(), IngestError> {
+    let tail_len = size.min(65_557) as usize;
+    let mut tail = vec![0u8; tail_len];
+    f.seek(SeekFrom::Start(size - tail_len as u64))?;
+    f.read_exact(&mut tail)?;
+    // Not finding the record is left to the zip library to report.
+    let Some(at) = (0..tail_len.saturating_sub(21)).rev().find(|&i| tail[i..i + 4] == [0x50, 0x4b, 0x05, 0x06]) else {
+        return Ok(());
+    };
+    let u16_at = |b: &[u8], i: usize| u64::from(u16::from_le_bytes([b[i], b[i + 1]]));
+    let u32_at = |b: &[u8], i: usize| u64::from(u32::from_le_bytes(b[i..i + 4].try_into().expect("4 bytes")));
+    let mut entries = u16_at(&tail, at + 10);
+    let mut dir_size = u32_at(&tail, at + 12);
+    let locator = at.checked_sub(20).filter(|&l| tail[l..l + 4] == [0x50, 0x4b, 0x06, 0x07]);
+    if let Some(l) = locator {
+        let offset = u64::from_le_bytes(tail[l + 8..l + 16].try_into().expect("8 bytes"));
+        let mut rec = [0u8; 56];
+        if offset.checked_add(56).is_some_and(|end| end <= size) {
+            f.seek(SeekFrom::Start(offset))?;
+            f.read_exact(&mut rec)?;
+            if rec[..4] == [0x50, 0x4b, 0x06, 0x06] {
+                entries = u64::from_le_bytes(rec[32..40].try_into().expect("8 bytes"));
+                dir_size = u64::from_le_bytes(rec[40..48].try_into().expect("8 bytes"));
+            }
+        }
+    }
+    if entries > (MAX_FILES * 2) as u64 {
+        return Err(invalid(format!("The zip has more than {MAX_FILES} files.")));
+    }
+    if dir_size > MAX_CENTRAL_DIR {
+        return Err(invalid("The zip's file list is too large."));
+    }
+    f.seek(SeekFrom::Start(0))?;
+    Ok(())
+}
+
 fn extract_zip(upload: &Path, upload_size: u64, dest: &Path) -> Result<Vec<PreparedFile>, IngestError> {
-    let mut archive = zip::ZipArchive::new(File::open(upload)?).map_err(|_| invalid("That isn't a valid zip file."))?;
+    let mut f = File::open(upload)?;
+    precheck_zip(&mut f, upload_size)?;
+    let mut archive = zip::ZipArchive::new(f).map_err(|_| invalid("That isn't a valid zip file."))?;
     if archive.len() > MAX_FILES * 2 {
         return Err(invalid(format!("The zip has more than {MAX_FILES} files.")));
     }
@@ -258,6 +303,30 @@ fn scan_warnings(files: &[PreparedFile]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An end-of-central-directory record claiming `entries` files and a
+    /// directory of `dir_size` bytes, with nothing else: the claim alone must be refused.
+    fn bare_eocd(entries: u16, dir_size: u32) -> Vec<u8> {
+        let mut b = vec![0x50, 0x4b, 0x05, 0x06, 0, 0, 0, 0];
+        b.extend_from_slice(&entries.to_le_bytes());
+        b.extend_from_slice(&entries.to_le_bytes());
+        b.extend_from_slice(&dir_size.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&0u16.to_le_bytes());
+        b
+    }
+
+    #[test]
+    fn zips_claiming_huge_directories_are_refused_before_reading_them() {
+        let dir = tempfile::tempdir().unwrap();
+        for (entries, size, want) in [(5000, 100, "more than"), (10, 9 * 1024 * 1024, "too large")] {
+            let p = dir.path().join("z.zip");
+            std::fs::write(&p, bare_eocd(entries, size)).unwrap();
+            let len = std::fs::metadata(&p).unwrap().len();
+            let err = precheck_zip(&mut File::open(&p).unwrap(), len).expect_err("refused");
+            assert!(matches!(&err, IngestError::Invalid(m) if m.contains(want)), "{err:?}");
+        }
+    }
 
     fn zip_of(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let mut buf = std::io::Cursor::new(Vec::new());

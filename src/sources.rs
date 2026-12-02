@@ -29,9 +29,13 @@ use crate::db::{new_id, now};
 use crate::error::AppError;
 use crate::state::AppState;
 
-/// At most this many items are looked at per run, so one huge prefix can't
-/// monopolise the server. The rest are picked up on the next run.
+/// Changed items imported per run. Unchanged items don't count, so a large
+/// prefix works through its changes over successive runs.
 pub const MAX_ITEMS_PER_RUN: usize = 200;
+/// Items listed per run. Beyond this the run says so and syncs the first ones.
+pub const MAX_ITEMS_LISTED: usize = 2_000;
+/// A manifest is a few lines; anything bigger isn't one.
+const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 const MANIFEST: &str = "publicserve.yaml";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -203,7 +207,12 @@ impl Item {
 
 /// Lists items under the prefix according to the layout.
 pub async fn list_items(store: &dyn ObjectStore, layout: &str) -> anyhow::Result<Vec<Item>> {
-    let top = store.list_with_delimiter(None).await.context("listing the source")?;
+    let mut top = store.list_with_delimiter(None).await.context("listing the source")?;
+    // Sorted first so the same items fall inside the cap every run.
+    top.objects.sort_by(|a, b| a.location.cmp(&b.location));
+    top.common_prefixes.sort();
+    top.objects.truncate(MAX_ITEMS_LISTED);
+    top.common_prefixes.truncate(MAX_ITEMS_LISTED);
     let mut items = Vec::new();
     match layout {
         "file_per_report" => {
@@ -383,6 +392,10 @@ pub struct RunSummary {
     pub published: i64,
     pub unchanged: i64,
     pub failed: i64,
+    /// Failed before and unchanged since, so not tried again.
+    pub still_failing: i64,
+    /// Changed, but over this run's limit; picked up by the next run.
+    pub waiting: i64,
     pub log: Vec<serde_json::Value>,
 }
 
@@ -437,7 +450,8 @@ pub async fn execute_run(state: &AppState, source: &Source, run_id: &str) -> Run
             &actor,
             ev.target("source", &source.id).detail(json!({
                 "run": run_id, "seen": summary.seen, "published": summary.published,
-                "unchanged": summary.unchanged, "failed": summary.failed, "error": error,
+                "unchanged": summary.unchanged, "failed": summary.failed, "still_failing": summary.still_failing,
+                "waiting": summary.waiting, "error": error,
             })),
         )
         .await?;
@@ -463,22 +477,41 @@ async fn run_inner(state: &AppState, source: &Source) -> Result<RunSummary, (Run
     let creds = fail!(open_credentials(state, source).await);
     let store = fail!(build_store(&source.location(), &creds));
     let items = fail!(list_items(store.as_ref(), &source.layout).await);
-    let known: HashMap<String, String> = fail!(
-        sqlx::query_as::<_, (String, String)>("SELECT item_key, manifest_hash FROM source_items WHERE source_id = ?")
-            .bind(&source.id)
-            .fetch_all(&state.db.r)
-            .await
+    if items.len() >= MAX_ITEMS_LISTED {
+        s.log.push(json!({"outcome": "truncated", "detail": format!(
+            "More than {MAX_ITEMS_LISTED} items under the prefix. Only the first {MAX_ITEMS_LISTED} are synced; split the source."
+        )}));
+    }
+    let known: HashMap<String, (String, Option<String>)> = fail!(
+        sqlx::query_as::<_, (String, String, Option<String>)>(
+            "SELECT item_key, manifest_hash, failed_hash FROM source_items WHERE source_id = ?"
+        )
+        .bind(&source.id)
+        .fetch_all(&state.db.r)
+        .await
     )
     .into_iter()
+    .map(|(k, h, f)| (k, (h, f)))
     .collect();
 
-    for item in items.into_iter().take(MAX_ITEMS_PER_RUN) {
+    let mut attempts = 0;
+    for item in items {
         s.seen += 1;
         let hash = item.manifest_hash();
-        if known.get(&item.key) == Some(&hash) {
+        let prior = known.get(&item.key);
+        if prior.is_some_and(|(ok, _)| *ok == hash) {
             s.unchanged += 1;
             continue;
         }
+        if prior.is_some_and(|(_, failed)| failed.as_deref() == Some(hash.as_str())) {
+            s.still_failing += 1;
+            continue;
+        }
+        if attempts >= MAX_ITEMS_PER_RUN {
+            s.waiting += 1;
+            continue;
+        }
+        attempts += 1;
         match import_item(state, source, store.as_ref(), &item).await {
             Ok((report_id, version_id, slug)) => {
                 s.published += 1;
@@ -486,7 +519,8 @@ async fn run_inner(state: &AppState, source: &Source) -> Result<RunSummary, (Run
                 let saved = sqlx::query(
                     "INSERT INTO source_items (source_id, item_key, report_id, manifest_hash, last_version, last_synced_at) \
                      VALUES (?,?,?,?,?,?) ON CONFLICT (source_id, item_key) DO UPDATE SET report_id = excluded.report_id, \
-                     manifest_hash = excluded.manifest_hash, last_version = excluded.last_version, last_synced_at = excluded.last_synced_at",
+                     manifest_hash = excluded.manifest_hash, last_version = excluded.last_version, last_synced_at = excluded.last_synced_at, \
+                     failed_hash = NULL, last_error = NULL",
                 )
                 .bind(&source.id)
                 .bind(&item.key)
@@ -504,9 +538,28 @@ async fn run_inner(state: &AppState, source: &Source) -> Result<RunSummary, (Run
                     Some(ItemError(m)) => m.clone(),
                     None => short_error(&e),
                 };
+                // Remember what failed, so it isn't downloaded again until it changes.
+                let saved = sqlx::query(
+                    "INSERT INTO source_items (source_id, item_key, manifest_hash, failed_hash, last_error, last_synced_at) \
+                     VALUES (?,?,'',?,?,?) ON CONFLICT (source_id, item_key) DO UPDATE SET \
+                     failed_hash = excluded.failed_hash, last_error = excluded.last_error, last_synced_at = excluded.last_synced_at",
+                )
+                .bind(&source.id)
+                .bind(&item.key)
+                .bind(&hash)
+                .bind(&msg)
+                .bind(now())
+                .execute(&state.db.w)
+                .await;
                 s.log.push(json!({"item": item.key, "outcome": "failed", "detail": msg}));
+                fail!(saved);
             }
         }
+    }
+    if s.waiting > 0 {
+        s.log.push(json!({"outcome": "waiting", "detail": format!(
+            "{} more changed items wait for the next run.", s.waiting
+        )}));
     }
     Ok(s)
 }
@@ -527,45 +580,57 @@ async fn import_item(
     }
     let work = state.store.temp_path();
     tokio::fs::create_dir_all(&work.0).await?;
+    // What the listing said is a promise, not a limit: the store could serve more.
+    let mut budget = MAX_UPLOAD_BYTES;
 
     let (upload_path, kind, manifest) = if source.layout == "file_per_report" {
         let path = work.0.join("report.html");
-        download(store, &item.files[0].location, &path).await?;
+        download(store, &item.files[0].location, &path, &mut budget).await?;
         (path, Kind::Html, HashMap::new())
     } else {
-        // Zip the folder so it goes through exactly the same validation as an upload.
         let folder = format!("{}/", item.key);
-        let zip_path = work.0.join("item.zip");
+        // The manifest first, so a bad slug fails before anything big is fetched.
         let mut manifest = HashMap::new();
-        let file = std::fs::File::create(&zip_path)?;
-        let mut zip = zip::ZipWriter::new(file);
-        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        if let Some(m) = item.files.iter().find(|m| m.location.as_ref().strip_prefix(&folder) == Some(MANIFEST)) {
+            let local = work.0.join("manifest");
+            let mut small = MAX_MANIFEST_BYTES;
+            download(store, &m.location, &local, &mut small)
+                .await
+                .map_err(|_| ItemError(format!("{MANIFEST} is missing or larger than 64 KB.")))?;
+            manifest = parse_manifest(&tokio::fs::read_to_string(&local).await.unwrap_or_default());
+        }
+        report_for(state, source, item, &manifest).await?;
+
+        let mut files = Vec::new();
         for (n, m) in item.files.iter().enumerate() {
             let rel = m.location.as_ref().strip_prefix(&folder).unwrap_or(m.location.as_ref()).to_string();
-            if rel.is_empty() || rel.ends_with('/') {
+            if rel.is_empty() || rel.ends_with('/') || rel == MANIFEST {
                 continue;
             }
             let local = work.0.join(format!("f{n}"));
-            download(store, &m.location, &local).await?;
-            if rel == MANIFEST {
-                manifest = parse_manifest(&std::fs::read_to_string(&local).unwrap_or_default());
-                continue;
-            }
-            zip.start_file(&rel, opts)?;
-            std::io::copy(&mut std::fs::File::open(&local)?, &mut zip)?;
-            std::fs::remove_file(&local)?;
+            download(store, &m.location, &local, &mut budget).await?;
+            files.push((rel, local));
         }
-        zip.finish()?;
+        // Zip the folder so it goes through exactly the same validation as an
+        // upload. File work, so off the async threads.
+        let zip_path = work.0.join("item.zip");
+        let zp = zip_path.clone();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            let mut zip = zip::ZipWriter::new(std::fs::File::create(&zp)?);
+            let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            for (rel, local) in files {
+                zip.start_file(&rel, opts)?;
+                std::io::copy(&mut std::fs::File::open(&local)?, &mut zip)?;
+                std::fs::remove_file(&local)?;
+            }
+            zip.finish()?;
+            Ok(())
+        })
+        .await??;
         (zip_path, Kind::Zip, manifest)
     };
 
-    let slug = match manifest.get("slug") {
-        Some(s) if crate::web::valid_slug(s) => s.clone(),
-        Some(s) => bail!(ItemError(format!("{MANIFEST} names an invalid slug: {s}"))),
-        None => {
-            slugify(&item.key).ok_or_else(|| ItemError(format!("Can't make a report slug from {:?}.", item.key)))?
-        }
-    };
+    let (slug, space_id) = report_for(state, source, item, &manifest).await?;
     let title = manifest.get("title").cloned().unwrap_or_else(|| item.key.clone());
     let upload_file = TempPath(work.0.join("upload"));
     tokio::fs::rename(&upload_path, &upload_file.0).await?;
@@ -575,7 +640,7 @@ async fn import_item(
     let p = publish::publish(
         state,
         &actor,
-        Target { org_id: &source.org_id, space_id: &source.space_id, slug: &slug, title: Some(&title) },
+        Target { org_id: &source.org_id, space_id: &space_id, slug: &slug, title: Some(&title) },
         Upload {
             file: upload_file,
             kind,
@@ -596,11 +661,79 @@ async fn import_item(
     Ok((p.report_id, p.version_id, slug))
 }
 
-async fn download(store: &dyn ObjectStore, from: &ObjPath, to: &std::path::Path) -> anyhow::Result<()> {
+/// Where an item publishes: (slug, space id). An item that has published before
+/// goes to the same report, wherever it has since been moved or renamed. A new
+/// item gets a slug from its manifest or name, and may not take over a report
+/// that the source didn't create, or that another of its items publishes to.
+async fn report_for(
+    state: &AppState,
+    source: &Source,
+    item: &Item,
+    manifest: &HashMap<String, String>,
+) -> anyhow::Result<(String, String)> {
+    let bound: Option<(String, String)> = sqlx::query_as(
+        "SELECT r.slug, r.space_id FROM source_items i JOIN reports r ON r.id = i.report_id \
+         WHERE i.source_id = ? AND i.item_key = ?",
+    )
+    .bind(&source.id)
+    .bind(&item.key)
+    .fetch_optional(&state.db.r)
+    .await?;
+    if let Some(found) = bound {
+        return Ok(found);
+    }
+    let slug = match manifest.get("slug") {
+        Some(s) if crate::web::valid_slug(s) => s.clone(),
+        Some(s) => bail!(ItemError(format!("{MANIFEST} names an invalid slug: {s}"))),
+        None => {
+            slugify(&item.key).ok_or_else(|| ItemError(format!("Can't make a report slug from {:?}.", item.key)))?
+        }
+    };
+    let taken: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM reports WHERE space_id = ?1 \
+         AND (slug = ?2 OR id = (SELECT report_id FROM report_aliases WHERE space_id = ?1 AND slug = ?2))",
+    )
+    .bind(&source.space_id)
+    .bind(&slug)
+    .fetch_optional(&state.db.r)
+    .await?;
+    if let Some(report_id) = taken {
+        let other: Option<String> =
+            sqlx::query_scalar("SELECT item_key FROM source_items WHERE source_id = ? AND report_id = ?")
+                .bind(&source.id)
+                .bind(&report_id)
+                .fetch_optional(&state.db.r)
+                .await?;
+        bail!(ItemError(match other {
+            Some(k) => format!(
+                "The slug {slug} is already used by the item {k:?}. Give one of them a different slug in {MANIFEST}."
+            ),
+            None => format!(
+                "The slug {slug} belongs to a report this source didn't create. Give the item a different slug in {MANIFEST}."
+            ),
+        }));
+    }
+    Ok((slug, source.space_id.clone()))
+}
+
+/// Downloads one object, stopping if it goes past `budget` bytes, which it
+/// reduces by what was read.
+async fn download(
+    store: &dyn ObjectStore,
+    from: &ObjPath,
+    to: &std::path::Path,
+    budget: &mut u64,
+) -> anyhow::Result<()> {
     let mut stream = store.get(from).await?.into_stream();
     let mut out = tokio::fs::File::create(to).await?;
     while let Some(chunk) = stream.next().await {
-        out.write_all(&chunk?).await?;
+        let chunk = chunk?;
+        let n = chunk.len() as u64;
+        if n > *budget {
+            bail!(ItemError("Larger than allowed while downloading.".into()));
+        }
+        *budget -= n;
+        out.write_all(&chunk).await?;
     }
     out.flush().await?;
     Ok(())

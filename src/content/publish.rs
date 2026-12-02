@@ -56,6 +56,9 @@ pub async fn publish(state: &AppState, actor: &Actor, target: Target<'_>, upload
     {
         return Err(bad("Titles can be up to 200 characters."));
     }
+    // Each publish can hold several times the upload size on disk while it
+    // extracts and encrypts, so only a few run at once; the rest wait their turn.
+    let _slot = state.publish_slots.acquire().await.map_err(anyhow::Error::from)?;
 
     let workdir = state.store.temp_path();
     let Upload { file, kind, filename, entrypoint, promote, notify } = upload;

@@ -50,10 +50,16 @@ pub async fn read_multipart(state: &AppState, mut mp: Multipart) -> AppResult<Up
                 file = Some((tmp, filename));
             }
         } else {
-            let text = field.text().await.map_err(|e| bad(format!("Upload failed: {e}")))?;
-            if text.len() > 4096 {
-                return Err(bad(format!("The {name} field is too long.")));
+            // Read in chunks and stop at the cap, rather than buffering whatever
+            // the client sends and checking afterwards.
+            let mut text = Vec::new();
+            while let Some(chunk) = field.chunk().await.map_err(|e| bad(format!("Upload failed: {e}")))? {
+                if text.len() + chunk.len() > 4096 {
+                    return Err(bad(format!("The {name} field is too long.")));
+                }
+                text.extend_from_slice(&chunk);
             }
+            let text = String::from_utf8(text).map_err(|_| bad(format!("The {name} field isn't text.")))?;
             fields.insert(name, text);
         }
     }

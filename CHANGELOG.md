@@ -36,6 +36,17 @@ Fixes from the December 2026 security review. Migrations run on start-up; no con
 - The server holds a lock on the data directory; a second server, `rotate-keys` and `store-migrate` refuse to run alongside it. Command-line tools never create or migrate a database and refuse one from another version. `backup` writes its file readable only by its owner. `audit-verify` fails on empty input.
 - `PUBLICSERVE_MASTER_KEY_PREVIOUS` is no longer read by the server, so a stale value can't stop it starting.
 
+### Sources
+- A run now imports up to 200 *changed* items. Unchanged ones no longer count, so items after the first 200 in a large prefix get imported over successive runs. (Before, they never were.) Listing stops at 2,000 items, and the run says so.
+- An item that failed is skipped until it changes, instead of being downloaded again every run. The source page marks failing items with the reason.
+- A source only publishes to reports it created. An item whose slug matches a report someone published by hand, or one another item uses, fails with an explanation. An item keeps updating its report after the report is renamed or moved.
+- The manifest is fetched first, so a bad slug fails before the rest downloads. Downloads stop at the size limit even if the store serves more than it listed. Zipping a folder no longer blocks the server's async threads.
+
+### Uploads
+- Zips are refused from their end-of-directory record if they claim more than 4,000 entries or an oversized file list, before the directory is read into memory.
+- At most four publishes run at once across uploads, the API and sources; others wait.
+- Text fields in upload forms are read up to their 4 KB limit instead of buffered in full first.
+
 ### Erasure
 - Erasing someone also removes their authenticator, recovery codes and sign-in provider links, records the removal in each org's audit log, and the account can't be re-enabled. The migration removes these for accounts already erased.
 

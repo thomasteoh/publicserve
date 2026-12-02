@@ -16,6 +16,8 @@ pub struct AppState {
     pub limiter: Arc<Limiter>,
     pub store: Store,
     pub jobs: Arc<crate::jobs::Runner>,
+    /// Publishes that may run at once, across uploads, the API and sources.
+    pub publish_slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl AppState {
@@ -39,6 +41,7 @@ impl AppState {
             limiter: Arc::default(),
             store,
             jobs: Arc::default(),
+            publish_slots: Arc::new(tokio::sync::Semaphore::new(4)),
         })
     }
 }

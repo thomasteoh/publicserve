@@ -291,3 +291,92 @@ async fn azure_files_import_with_the_sync_api() {
         sqlx::query_scalar("SELECT slug FROM reports ORDER BY slug").fetch_all(&t.state.db.r).await.unwrap();
     assert_eq!(slugs, ["monthly-ops", "risk-register"]);
 }
+
+#[tokio::test]
+async fn sources_keep_to_their_own_reports_and_dont_retry_unchanged_failures() {
+    let prefix = format!("own-{}", publicserve::db::new_id().to_lowercase());
+    let Some((bucket, endpoint)) = s3_writer(&prefix) else {
+        eprintln!("skipped: PUBLICSERVE_TEST_S3_ENDPOINT not set");
+        return;
+    };
+    put(bucket.as_ref(), "q3/index.html", "<p>Q3</p>").await;
+    put(bucket.as_ref(), "Q3 copy/index.html", "<p>copy</p>").await;
+    put(bucket.as_ref(), "Q3 copy/publicserve.yaml", "slug: q3\n").await;
+    put(bucket.as_ref(), "takeover/index.html", "<p>mine now</p>").await;
+    put(bucket.as_ref(), "takeover/publicserve.yaml", "slug: board-pack\n").await;
+
+    let ep = endpoint.clone();
+    let t = TestApp::with_config(move |c| c.source_endpoints = vec![ep]).await;
+    let (mut ada, _bob) = setup(&t).await;
+    let sid = space_id(&t).await;
+    let org: String = sqlx::query_scalar("SELECT id FROM orgs").fetch_one(&t.state.db.r).await.unwrap();
+    // A report someone published by hand.
+    sqlx::query("INSERT INTO reports (id, space_id, org_id, slug, title, created_at, created_by) VALUES ('R1', ?, ?, 'board-pack', 'Board pack', 0, 'x')")
+        .bind(&sid)
+        .bind(&org)
+        .execute(&t.state.db.w)
+        .await
+        .unwrap();
+    let csrf = t.csrf(&mut ada).await;
+    let f = vec![
+        ("_csrf", csrf.clone()),
+        ("name", "Pipeline".to_string()),
+        ("space_id", sid),
+        ("kind", "s3".into()),
+        ("bucket", "publicserve".into()),
+        ("prefix", prefix.clone()),
+        ("layout", "folder_per_report".into()),
+        ("schedule", "manual".into()),
+        ("auto_promote", "1".into()),
+        ("region", "us-east-1".into()),
+        ("endpoint", endpoint),
+        ("access_key_id", std::env::var("AWS_ACCESS_KEY_ID").unwrap()),
+        ("secret_access_key", std::env::var("AWS_SECRET_ACCESS_KEY").unwrap()),
+    ];
+    assert_eq!(t.post(&mut ada, "/o/acme/sources", &form(&f)).await.status, StatusCode::SEE_OTHER);
+    let source_id: String = sqlx::query_scalar("SELECT id FROM sources").fetch_one(&t.state.db.r).await.unwrap();
+    let source = sources::load(&t.state.db.r, &source_id).await.unwrap().unwrap();
+    let sync = || async {
+        let run = sources::start_run(&t.state, &source, "manual", None).await.unwrap();
+        sources::execute_run(&t.state, &source, &run).await
+    };
+
+    let s = sync().await;
+    // "Q3 copy" sorts before "q3", so it takes the slug and q3 is refused.
+    assert_eq!((s.published, s.failed), (1, 2), "{:?}", s.log);
+    let log = serde_json::to_string(&s.log).unwrap();
+    assert!(log.contains("already used by the item"), "{log}");
+    assert!(log.contains("didn't create"), "{log}");
+    let hand: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM versions WHERE report_id = 'R1'")
+        .fetch_one(&t.state.db.r)
+        .await
+        .unwrap();
+    assert_eq!(hand, 0, "the hand-published report is untouched");
+
+    // Unchanged failures aren't fetched again; changing one tries it again.
+    let s = sync().await;
+    assert_eq!((s.failed, s.still_failing, s.unchanged), (0, 2, 1), "{:?}", s.log);
+    put(bucket.as_ref(), "takeover/publicserve.yaml", "slug: takeover\n").await;
+    let s = sync().await;
+    assert_eq!((s.published, s.still_failing), (1, 1), "{:?}", s.log);
+
+    // A renamed report keeps receiving its item's versions.
+    let csrf = t.csrf(&mut ada).await;
+    let old: String = sqlx::query_scalar("SELECT slug FROM reports WHERE slug IN ('q3') LIMIT 1")
+        .fetch_one(&t.state.db.r)
+        .await
+        .unwrap();
+    let r =
+        t.post(&mut ada, &format!("/o/acme/s/finance/r/{old}/slug"), &[("_csrf", &csrf), ("slug", "q3-fy26")]).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text());
+    put(bucket.as_ref(), "Q3 copy/index.html", "<p>copy v2</p>").await;
+    let s = sync().await;
+    assert_eq!(s.published, 1, "{:?}", s.log);
+    let versions: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM versions v JOIN reports r ON r.id = v.report_id WHERE r.slug = 'q3-fy26'",
+    )
+    .fetch_one(&t.state.db.r)
+    .await
+    .unwrap();
+    assert_eq!(versions, 2);
+}

@@ -309,8 +309,18 @@ async fn detail(
     .bind(&s.id)
     .fetch_all(&state.db.r)
     .await?;
-    let items: Vec<(String, Option<String>, Option<String>, i64)> = sqlx::query_as(
-        "SELECT i.item_key, r.slug, r.title, i.last_synced_at FROM source_items i LEFT JOIN reports r ON r.id = i.report_id \
+    #[derive(sqlx::FromRow)]
+    struct ItemRow {
+        item_key: String,
+        report_slug: Option<String>,
+        title: Option<String>,
+        space_slug: Option<String>,
+        last_synced_at: i64,
+        last_error: Option<String>,
+    }
+    let items: Vec<ItemRow> = sqlx::query_as(
+        "SELECT i.item_key, r.slug AS report_slug, r.title, sp.slug AS space_slug, i.last_synced_at, i.last_error \
+         FROM source_items i LEFT JOIN reports r ON r.id = i.report_id LEFT JOIN spaces sp ON sp.id = r.space_id \
          WHERE i.source_id = ? ORDER BY i.item_key",
     )
     .bind(&s.id)
@@ -370,12 +380,19 @@ async fn detail(
             h2 { "Reports from this source" }
             @if items.is_empty() { p.muted { "None yet." } } @else {
                 table {
-                    tr { th { "Item" } th { "Report" } th { "Last imported" } }
-                    @for (key, rslug, rtitle, at) in &items {
+                    tr { th { "Item" } th { "Report" } th { "Last checked" } }
+                    @for i in &items {
                         tr {
-                            td { code { (key) } }
-                            td { @if let (Some(r), Some(t)) = (rslug, rtitle) { a href={ "/o/" (org.slug) "/s/" (space.0) "/r/" (r) } { (t) } } }
-                            td { (ui::fmt_time(*at)) }
+                            td { code { (i.item_key) } }
+                            td {
+                                @if let (Some(r), Some(t), Some(sp)) = (&i.report_slug, &i.title, &i.space_slug) {
+                                    a href={ "/o/" (org.slug) "/s/" (sp) "/r/" (r) } { (t) }
+                                }
+                                @if let Some(e) = &i.last_error {
+                                    " " span.badge.warn { "failing" } " " span.muted { (e) " It's tried again when the item changes." }
+                                }
+                            }
+                            td { (ui::fmt_time(i.last_synced_at)) }
                         }
                     }
                 }

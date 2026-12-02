@@ -126,7 +126,8 @@
   <li>Choose how often to check: only when asked, every hour, or every day. A pipeline can also trigger a sync with an API token of the <em>sync</em> type.</li>
   <li>Decide whether updates become current straight away, or arrive as drafts for someone to check and promote.</li>
 </ul>
-<p>Give the source keys that can only list and read that location. PublicServe tests them before saving, stores them encrypted, and never shows them again. Sources can't use the server's own cloud identity. Unchanged reports are skipped, so a sync that finds nothing new imports nothing. Each run's results, including anything that failed and why, are on the source's page.</p>
+<p>Give the source keys that can only list and read that location. PublicServe tests them before saving, stores them encrypted, and never shows them again. Sources can't use the server's own cloud identity. Unchanged reports are skipped, so a sync that finds nothing new imports nothing. Each run's results, including anything that failed and why, are on the source's page. An item that failed isn't downloaded again until something in it changes. A run imports at most 200 changed items; any more wait for the next run.</p>
+<p>A source only ever publishes to reports it created. Once an item has published, it keeps updating that report even if someone renames or moves it. If an item's slug would land on a report someone published by hand, or on one another item already uses, the item fails with a message saying so, and the existing report is left alone.</p>
 <p>Imported reports are copies. PublicServe serves them itself, with the same access control and audit as any other report, and deleting a source leaves its reports in place.</p>
 
 <h3>Seeing who can read a report</h3>
