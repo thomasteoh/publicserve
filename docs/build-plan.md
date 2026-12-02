@@ -147,7 +147,7 @@ CREATE TABLE share_links (
 ```
 
 - **URL** is `/l/{prefix}_{secret}`, with the secret stored as an HMAC like API tokens. Links always expire, so there's no public-forever mode. Making a report public is a different product decision and isn't in this plan.
-- **Passcode** is optional unless policy requires it, hashed with argon2id because people choose short ones. Attempts are limited to 5 per link per IP per 15 minutes. A wrong passcode and a dead link look identical.
+- **Passcode** is optional unless policy requires it, hashed with argon2id because people choose short ones. Attempts are limited to 5 per link per address per 15 minutes, and 10 wrong guesses from anywhere pause the link. (The passcode form only appears for a live link, so a wrong passcode says so rather than pretending the link is dead.)
 - **Viewing** reuses the capability mechanism with a second kind of principal: the cap names `L{link_id}` instead of a user id. `verify_cap` stays the same; `serve.rs` branches on the principal kind and checks the link is live, the version matches, and views remain. One code path for both is what keeps link viewing inside the same sandbox, CSP and audit as everything else.
 - **View counting** happens once per opening of the link: the first document loaded under that opening's capability counts, in the same transaction as the `content.view` event. Past `max_views` the link returns 410. (Changed after the December 2026 review; it originally counted every HTML load.)
 - **Responses** to link pages add `X-Robots-Tag: noindex, nofollow`.
@@ -230,7 +230,7 @@ CREATE TABLE sync_runs (
 - **Change detection.** If the item's manifest hash hasn't changed, nothing is downloaded and no version is created. Rerunning a sync is cheap and idempotent.
 - **Same pipeline.** Downloads go to the temp dir and through `publish::publish`, so every validation limit applies.
 - **Credentials** are write-only in the UI, with a "test connection" button. The docs recommend read-only credentials and show the minimal IAM policy and Azure role.
-- **SSRF guard.** Endpoints are AWS regional S3, `*.blob.core.windows.net`, or hosts the operator lists in `PUBLICSERVE_SOURCE_ENDPOINTS`. No redirects are followed. Addresses are resolved and private ranges refused unless explicitly allowlisted.
+- **SSRF guard.** Endpoints are AWS regional S3, `*.blob.core.windows.net`, or hosts the operator lists in `PUBLICSERVE_SOURCE_ENDPOINTS`, matched exactly, with bucket, account and region names checked against their character sets. No redirects are followed. (Built as an allowlist only: addresses aren't resolved and checked against private ranges, so an operator-listed host is trusted as given.)
 - **Triggers.** Schedule via the job runner, a manual button, or `POST /api/v1/sources/{id}/sync` with a token. Tokens gain a scope: `publish` (today) or `sync`.
 - **Limits.** One sync at a time per org, a cap on items per run, and a run log on the source page.
 
@@ -242,8 +242,8 @@ CREATE TABLE sync_runs (
 
 | Feature | Design |
 |---|---|
-| Audit retention | Per-org setting: 90-day floor, default 2 years, or indefinite. The purge job first appends an `audit.checkpoint` event recording the last MAC and count of the range it removes, then deletes whole days through a guard row the triggers check. Verification restarts from the newest checkpoint. Reducing retention is audited at high severity |
-| Daily digest | Emails org admins the day's event count and chain head MAC. Rewriting history then means beating copies in mailboxes the attacker doesn't control. Optional webhook for a SIEM |
+| Audit retention | Per-org setting: 90-day floor, default 2 years, or indefinite. The purge job first appends an `audit.checkpoint` event recording the last MAC and count of the range it removes, then deletes through that event's sequence number via a guard row, scoped to one chain, that the triggers check. Verification restarts from a checkpoint. Reducing retention is audited at high severity |
+| Daily digest | Emails org admins the day's event counts and the chain head's number and fingerprint, and platform admins the same for the platform chain. Rewriting history then means beating copies in mailboxes the attacker doesn't control. (A SIEM webhook was planned and not built.) |
 | Key rotation | `publicserve rotate-keys` with old and new master keys set. Rewraps org data keys and keeps every earlier version's audit and token keys in the database, wrapped under the new key. Token, link and audit MACs carry a key version. (Built without `--reencrypt`. Rotation protects data from then on; anyone who already holds the old key and a database copy can read that copy's content either way, so re-encrypting the live files wouldn't change what's exposed.) |
 | Version retention | Per-space "keep last N versions" or "keep for N days". Withdrawal goes through the phase 3 path, so every disposal is audited |
 | Org deletion | Platform admin action with a 14-day grace period that org admins are emailed about and can see. On expiry: delete the wrapped key (content becomes unreadable once older database backups expire), delete blobs and rows, and keep the platform event. Offer the org's audit export during the grace period |

@@ -59,7 +59,7 @@ Send `application/zip` for a multi-file site. Self-contained output (`embed-reso
 - Reports run in a sandboxed iframe with an opaque origin. Their script can't read the session, call the app or contact other hosts. `e2e/sandbox-probe.js` checks this in Chromium.
 - Report files are authorised by a short-lived capability in the URL, re-checked against current permissions on every request.
 - Report files are encrypted per organisation with AES-256-GCM. Platform admins manage organisations but can't see inside them.
-- Every change and every report view is written to an HMAC-chained audit log in the same transaction. `publicserve audit-verify` checks the chains; org admins can export and verify offline.
+- Every change and every report view is written to an HMAC-chained audit log in the same transaction. `publicserve audit-verify` checks the chains; org admins can export them and check the daily digest fingerprints against the log.
 
 ## Commands
 
@@ -78,4 +78,4 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 ```
 
-CI runs fmt, clippy, tests, `cargo deny` and a container smoke test. Pushing to `main` publishes `:edge` to GHCR; a `vX.Y.Z` tag publishes `:X.Y.Z`, `:X.Y` and `:latest` after a Trivy scan, with SBOM and provenance attestations.
+CI runs fmt, clippy, tests, `cargo deny`, the S3 and Azure store tests, a browser sandbox probe and a container smoke test. Pushing to `main` publishes `:edge` to GHCR, and a `vX.Y.Z` tag publishes `:X.Y.Z`, `:X.Y` and `:latest`, each only after that suite passes and a Trivy scan of every architecture, with SBOM and provenance attestations. Bump `version` in `Cargo.toml` before tagging; the release checks they match.

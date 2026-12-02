@@ -51,7 +51,7 @@ What we dropped and why:
 3. Report content can't read the reader's session or call the API as them.
 4. The operator of the storage underneath (a disk, a bucket) can't read report content. Content is encrypted per organisation.
 5. The platform admin runs the tenancy but can't read any organisation's reports.
-6. Every sign-in, read, publish and permission change lands in a tamper-evident log that the org can export and verify offline.
+6. Every sign-in, read, publish and permission change lands in a tamper-evident log that the org can export, and check against the fingerprints emailed to its admins each day.
 7. CI publishes a report with one `curl`.
 
 ### Non-goals
@@ -91,14 +91,15 @@ Every secret can come from `NAME` or from a file at `NAME_FILE`, for Docker and 
 | `PUBLICSERVE_MAIL_FROM` | yes, unless dev | From address |
 | `PUBLICSERVE_DATA_DIR` | no | Default `/data` |
 | `PUBLICSERVE_LISTEN` | no | Default `0.0.0.0:8080` |
-| `PUBLICSERVE_TRUSTED_PROXIES` | no | CIDRs whose `X-Forwarded-For` is believed. Default none, so audit records the socket peer |
+| `PUBLICSERVE_TRUSTED_PROXIES` | no | CIDRs whose `X-Forwarded-For` is believed. Set it behind any proxy: with none, every visitor shares the proxy's address for rate limits and audit, and the server warns |
 | `PUBLICSERVE_AUDIT_IP` | no | `full` (default), `truncated` (/24 and /48) or `none` |
 | `PUBLICSERVE_CONTENT_ALLOWED_HOSTS` | no | Extra origins report content may load from, such as `https://cdn.plot.ly`. Default none |
 | `PUBLICSERVE_PLATFORM_AUDIT_RETENTION_DAYS` | no | Platform chain retention in days. Default 730, minimum 90, 0 keeps everything |
 | `PUBLICSERVE_MASTER_KEY_PREVIOUS` | no | Old master key during rotation |
 | `PUBLICSERVE_CONTENT_URL` | no | Separate origin for report content, on a different site from the base URL |
 | `PUBLICSERVE_STORE` | no | `s3://bucket/prefix` or `az://container/prefix` for report files. Default is local disk under the data directory |
-| `PUBLICSERVE_OIDC` | no | Comma-separated provider ids, each configured with `PUBLICSERVE_OIDC_<ID>_ISSUER`, `_CLIENT_ID`, `_CLIENT_SECRET`, and optional `_LABEL`, `_TRUST_EMAIL`, `_SATISFIES_MFA` |
+| `PUBLICSERVE_OIDC` | no | Comma-separated provider ids, each configured with `PUBLICSERVE_OIDC_<ID>_ISSUER`, `_CLIENT_ID`, `_CLIENT_SECRET`, and optional `_LABEL`, `_ALLOWED_DOMAINS`, `_TRUST_EMAIL` (needs `_ALLOWED_DOMAINS`), `_SATISFIES_MFA` |
+| `PUBLICSERVE_SOURCE_ENDPOINTS` | no | Extra S3 or Azure endpoints sources may connect to (MinIO, sovereign clouds, emulators), matched exactly |
 | `PUBLICSERVE_REQUIRE_MFA_PLATFORM_ADMINS` | no | Platform admins must use two-step sign-in |
 | `PUBLICSERVE_DEV` | no | Allows `http://`, prints magic links to the log instead of mailing them |
 
@@ -121,7 +122,7 @@ The bootstrap admin, plus anyone they promote. A platform admin can:
 - promote and demote other platform admins (never the last one)
 - read the platform audit chain, which records all of the above
 
-A platform admin **can't** see spaces, report titles, members below admin, or content in any organisation. The admin pages show counts only. If the platform admin also needs to read an org's reports, an org admin has to add them as a member, and that addition goes in the org's own audit log. The platform side can add further org admins but never a platform admin, never by promoting an existing member, and the org's current admins are emailed when it happens. The point is that the people who run the box and the people who own the data are different people, and the org can see when that line gets crossed.
+A platform admin **can't** see spaces, report titles, member lists below admin, or content in any organisation. The admin pages show counts only. They can look up one person by exact email, to disable, erase or reset their second factor, and see that person's status and how many organisations they belong to, not which. If the platform admin also needs to read an org's reports, an org admin has to add them as a member, and that addition goes in the org's own audit log. The platform side can add further org admins but never a platform admin, never by promoting an existing member, and the org's current admins are emailed when it happens. The point is that the people who run the box and the people who own the data are different people, and the org can see when that line gets crossed.
 
 Suspending an org stops its members signing in to it and stops its tokens publishing. Nothing gets deleted.
 
@@ -149,7 +150,7 @@ Auditors can't read content. Keeping the audit function apart from the reading f
 | Archive a report | ✓ | | |
 | Manage space members | ✓ | | |
 
-Effective permission is the union of org role and space role. Anyone without a path to a space gets 404 for it and for everything inside it. The audit log records the real reason.
+Effective permission is the union of org role and space role. Anyone without a path to a space gets 404 for it and for everything inside it. Permission refusals aren't audited (a 404 is indistinguishable from a typo); sign-in refusals are.
 
 The org must always keep at least one admin. Removing or demoting the last one is refused.
 
@@ -164,7 +165,7 @@ The org must always keep at least one admin. Removing or demoting the last one i
 
 Requests are rate-limited per email (5 per 15 minutes) and per IP (20 per 15 minutes). Requesting a new link invalidates older unused ones for that address.
 
-Browser binding: `/login` sets a short-lived `__Host-ps_login` cookie holding a random nonce, and the stored token carries its hash. If the verify POST arrives from a browser without the matching cookie, the confirmation page says the link was opened on a different device and asks the user to confirm again. This catches a forwarded link without breaking "requested on the laptop, opened on the phone". Phase 1 records the mismatch in the audit detail; a strict mode can come later if anyone asks.
+Browser binding: `/login` sets a short-lived `__Host-ps_login` cookie holding a random nonce, and the stored token carries its hash. If the verify POST arrives from a browser without the matching cookie, the sign-in still succeeds and the audit detail records `same_browser: false`, so "requested on the laptop, opened on the phone" keeps working. Orgs that want more turn on strict binding (D2): then a mismatched browser is refused, before the link is used up, so the right browser can still use it.
 
 ### Bootstrap
 
@@ -346,7 +347,7 @@ Rotation: set the new key in `PUBLICSERVE_MASTER_KEY` and the old one in `PUBLIC
 ## 11. Privacy
 
 - **Personal data held:** email, optional display name, session and audit metadata (IP per setting, user agent). Nothing else.
-- **No third-party calls** except the SMTP server you configure. No telemetry, no update checks, no fonts or scripts from CDNs in the app UI.
+- **No calls beyond what the operator configures**: the SMTP server, sign-in providers' discovery, token and key endpoints, an S3 or Azure content store, and source buckets. No telemetry, no update checks, no fonts or scripts from CDNs in the app UI.
 - **Readers aren't exposed to third parties.** The content CSP blocks third-party loads by default (section 8.3).
 - **Separation of duties.** The operator can't read content on disk (encryption), the platform admin can't read it through the app (section 5), and auditors can't read content at all.
 - **Erasure.** Deleting a user removes their email, name and memberships. Audit events stay until retention removes them, because the log can't be edited without breaking its chain; see D4 in `docs/build-plan.md`. Deleting an org, after a 14-day grace period, removes its data key, so its content can't be read from content backups once older database backups have expired. Erasure also removes authenticator secrets, recovery codes and provider links, clears the person's name and note from queued emails, and is recorded in each org they belonged to. The platform chain has its own retention (`PUBLICSERVE_PLATFORM_AUDIT_RETENTION_DAYS`).
@@ -388,6 +389,6 @@ Rotation: set the new key in `PUBLICSERVE_MASTER_KEY` and the old one in `PUBLIC
 
 ## 15. Open decisions
 
-- **D1. OIDC.** Resolved: built. Providers are configured by the operator, link to existing accounts by verified email on first use, then by issuer and subject.
+- **D1. OIDC.** Resolved: built. Providers are configured by the operator, link to existing accounts by verified email on first use (within `_ALLOWED_DOMAINS`, and never for platform admins or people with an authenticator, who link from their account page), then by issuer and subject.
 - **D2. Strict browser binding.** Resolved: an org setting. Applies to anyone in an org that turns it on.
-- **D3. TOTP second factor.** Resolved: built, optional per person, required for org admins by org setting and for platform admins by `PUBLICSERVE_REQUIRE_MFA_PLATFORM_ADMINS`. A provider the operator trusts to enforce its own second factor can satisfy it.
+- **D3. TOTP second factor.** Resolved: built, optional per person, required for org admins by org setting and for platform admins by `PUBLICSERVE_REQUIRE_MFA_PLATFORM_ADMINS`. A provider the operator trusts to enforce its own second factor can satisfy it, for people without an authenticator of their own.

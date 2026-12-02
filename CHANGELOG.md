@@ -2,9 +2,20 @@
 
 PublicServe follows semantic versioning. Database migrations run on start-up and only move forward, so upgrading is safe and downgrading isn't: restore a backup instead. Until 1.0, minor versions may change configuration; the notes say when.
 
-## Unreleased
+## 0.7.0 (not yet tagged)
 
-Fixes from the December 2026 security review. Migrations run on start-up; no configuration changes. One behaviour change for existing orgs: report popups start off (see Report content).
+Fixes from the December 2026 security review. Migrations 0007 to 0013 run on start-up.
+
+Before upgrading:
+- If a sign-in provider sets `_TRUST_EMAIL`, add `_ALLOWED_DOMAINS` with the domains its directory owns, or the server won't start.
+- Set `PUBLICSERVE_TRUSTED_PROXIES` if you run behind a reverse proxy and haven't.
+- Pin the publish action to this release; it sends titles in a form older servers don't read.
+
+After upgrading:
+- Report popups start off. Org admins whose reports open links in new tabs turn them on under Settings.
+- New share-link passcodes need eight characters. Existing links keep theirs.
+- Platform admins, and people with an authenticator app, link sign-in providers from their account page.
+- Start the server once with the current master key before the next `rotate-keys`, so it can record which key that is.
 
 ### Roles
 - Making a member an auditor now takes them out of their spaces and ends their shared reports. Before, they kept reading content. The migration cleans up existing auditors, and the access rule ignores space and share rows for auditors regardless.
@@ -13,7 +24,7 @@ Fixes from the December 2026 security review. Migrations run on start-up; no con
 - Disabled admins no longer count as an org's or the instance's remaining admin. Last-admin checks for removal, disabling and erasure run inside the change's transaction, so two admins can't remove each other at once.
 
 ### Sign-in
-- The bootstrap address only works for the first sign-in. Previously it became platform admin again whenever no active platform admin existed. `publicserve add-platform-admin EMAIL` is the recovery path. Before the bootstrap, provider sign-in is limited to the bootstrap address too.
+- The bootstrap address only works for the first sign-in. Previously it became platform admin again whenever no active platform admin existed. `publicserve add-platform-admin EMAIL` is the recovery path.
 - Each view of the authenticator setup page shows a new key tied to that session, valid for 15 minutes. A key seen in another session can't be the one someone enrols.
 - Only a confirmed authenticator passes the second step or issues recovery codes. Turning two-step sign-in off and getting new recovery codes are now rate limited.
 

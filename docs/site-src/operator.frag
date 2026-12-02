@@ -43,11 +43,11 @@
 
 <h2>Deploy with Compose and Caddy</h2>
 <pre><span class="c"># Generate the master key once and keep a copy somewhere safe.</span>
-docker run --rm ghcr.io/thomasteoh/publicserve:edge gen-key &gt; master_key
+docker run --rm ghcr.io/thomasteoh/publicserve:0.7.0 gen-key &gt; master_key
 chmod 600 master_key</pre>
 <pre><span class="k">services</span>:
   <span class="k">publicserve</span>:
-    <span class="k">image</span>: <span class="s">ghcr.io/thomasteoh/publicserve:edge</span>
+    <span class="k">image</span>: <span class="s">ghcr.io/thomasteoh/publicserve:0.7.0</span>  <span class="c"># pin a release; :edge follows main</span>
     <span class="k">read_only</span>: <span class="s">true</span>
     <span class="k">restart</span>: <span class="s">unless-stopped</span>
     <span class="k">environment</span>:
