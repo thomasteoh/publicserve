@@ -555,3 +555,33 @@ async fn exports_cover_factors_providers_links_and_tokens() {
         "events about you, not only by you"
     );
 }
+
+#[tokio::test]
+async fn api_titles_keep_their_accents() {
+    let t = TestApp::new().await;
+    let (_root, mut ada, _, _) = setup(&t).await;
+    let tok = token(&t, &mut ada).await;
+    let send = |slug: &'static str, name: &'static str, value: &'static [u8]| {
+        let (t, tok) = (&t, tok.clone());
+        async move {
+            t.send(
+                &mut Browser::default(),
+                Request::post(format!("/api/v1/reports/{slug}/versions"))
+                    .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+                    .header(header::CONTENT_TYPE, "text/html")
+                    .header(name, axum::http::HeaderValue::from_bytes(value).unwrap()),
+                Body::from("<p>x</p>"),
+            )
+            .await
+        }
+    };
+    assert_eq!(send("raw", "x-publicserve-title", "Qualité des soins".as_bytes()).await.status, StatusCode::CREATED);
+    assert_eq!(
+        send("enc", "x-publicserve-title-encoded", b"Te%20Whatu%20Ora%20%E2%80%94%20M%C4%81ori").await.status,
+        StatusCode::CREATED
+    );
+    assert_eq!(send("bad", "x-publicserve-title", &[0x51, 0xff, 0xfe]).await.status, StatusCode::BAD_REQUEST);
+    let titles: Vec<String> =
+        sqlx::query_scalar("SELECT title FROM reports ORDER BY slug").fetch_all(&t.state.db.r).await.unwrap();
+    assert_eq!(titles, ["Te Whatu Ora — Māori", "Qualité des soins"]);
+}

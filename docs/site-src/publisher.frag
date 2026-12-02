@@ -33,13 +33,14 @@
 <p>Ask an org admin for a publish token for your space, and store it as a CI secret.</p>
 <h3>GitHub Actions</h3>
 <pre><span class="k">- run</span>: quarto render report.qmd
-<span class="k">- uses</span>: <span class="s">thomasteoh/publicserve/publish@main</span>
+<span class="k">- uses</span>: <span class="s">thomasteoh/publicserve/publish@v0.7.0</span>  <span class="c"># the release your server runs</span>
   <span class="k">with</span>:
     <span class="k">url</span>: <span class="s">https://reports.example.com</span>
     <span class="k">token</span>: <span class="s">${{ secrets.PUBLICSERVE_TOKEN }}</span>
     <span class="k">slug</span>: <span class="s">q3-board-pack</span>
     <span class="k">file</span>: <span class="s">report.html</span>
     <span class="k">title</span>: <span class="s">Q3 board pack</span></pre>
+<p>Pin the action to the release tag your server runs, or to a commit SHA. It handles your token, so it shouldn't follow a branch that can change under you. Titles and messages in any language are sent percent-encoded.</p>
 <p>Set <code>promote: false</code> to publish drafts from pull requests, or <code>notify: true</code> with an optional <code>message</code> to email every reader. The step outputs <code>version-id</code> and <code>url</code>, turns upload warnings into annotations, and fails the job if publishing fails.</p>
 <h3>Anything else</h3>
 <pre>curl -fsS -X POST "$PUBLICSERVE_URL/api/v1/reports/q3-board-pack/versions" \
@@ -51,7 +52,7 @@
 <table>
   <tr><th>Header</th><th>Purpose</th></tr>
   <tr><td><code>Content-Type</code></td><td><code>text/html</code> or <code>application/zip</code></td></tr>
-  <tr><td><code>X-PublicServe-Title</code></td><td>Title, used when the slug is new</td></tr>
+  <tr><td><code>X-PublicServe-Title</code></td><td>Title, used when the slug is new. Send it as UTF-8, or percent-encoded in <code>X-PublicServe-Title-Encoded</code>. The same <code>-Encoded</code> form works for the entry page and message</td></tr>
   <tr><td><code>X-PublicServe-Promote</code></td><td><code>true</code> makes this version current. A new report's first version is always current</td></tr>
   <tr><td><code>X-PublicServe-Entrypoint</code></td><td>Entry page inside a zip</td></tr>
   <tr><td><code>X-PublicServe-Notify</code></td><td><code>true</code> emails everyone who can read the report</td></tr>

@@ -75,7 +75,7 @@ Phases 4 to 7 add their own jobs here.
 
 - **Range requests.** Map the byte range to 64 KiB chunks, decrypt only those, slice. It's needed for video seeking, and cheap because the chunk layout already allows it.
 - **CORS on capability content.** Quarto website search fetches `search.json`. From an opaque origin that's a cross-origin request, so it fails today. Content responses get `Access-Control-Allow-Origin: *` without credentials. That grants nothing new: the capability in the URL is already the credential. It needs a test confirming cookies are never honoured on `/c/`.
-- **GitHub Action.** A composite `publish/action.yml` in this repo, used as `thomasteoh/publicserve/publish@v0`. It wraps the curl call, fails the job on error, and outputs the version id and URL.
+- **GitHub Action.** A composite `publish/action.yml` in this repo, used pinned to a release tag or commit SHA, such as `thomasteoh/publicserve/publish@v0.7.0`. It wraps the curl call, fails the job on error, and outputs the version id and URL.
 
 ### 3.4 Release and docs
 

@@ -1,0 +1,5 @@
+# Pinned so a new compiler or clippy release can't fail CI on an unrelated
+# commit. Dependabot doesn't update this; bump it deliberately.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]

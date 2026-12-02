@@ -41,7 +41,9 @@ curl -fsS -X POST "$PUBLICSERVE_URL/api/v1/reports/q3-board-pack/versions" \
 Or use the GitHub Action:
 
 ```yaml
-- uses: thomasteoh/publicserve/publish@main
+# Pin to the release tag that matches your server, or a commit SHA: the
+# action handles your token, so don't follow a moving branch.
+- uses: thomasteoh/publicserve/publish@v0.7.0
   with:
     url: https://reports.example.com
     token: ${{ secrets.PUBLICSERVE_TOKEN }}

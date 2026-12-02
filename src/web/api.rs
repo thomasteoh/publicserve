@@ -109,6 +109,41 @@ fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name).and_then(|v| v.to_str().ok()).map(str::trim).filter(|s| !s.is_empty())
 }
 
+/// A free-text header such as a title. `<name>-Encoded`, percent-encoded UTF-8,
+/// wins if present; otherwise the raw header, taken as UTF-8 (which is what
+/// curl and most clients send for non-ASCII text). Anything undecodable is an
+/// error rather than silently dropped.
+fn text_header(headers: &HeaderMap, name: &str) -> AppResult<Option<String>> {
+    let encoded = format!("{name}-encoded");
+    let text = if let Some(v) = headers.get(encoded.as_str()) {
+        percent_decode(v.as_bytes())
+            .ok_or_else(|| AppError::BadRequest(format!("{encoded} isn't percent-encoded UTF-8.")))?
+    } else if let Some(v) = headers.get(name) {
+        String::from_utf8(v.as_bytes().to_vec())
+            .map_err(|_| AppError::BadRequest(format!("{name} isn't UTF-8. Send {encoded} percent-encoded instead.")))?
+    } else {
+        return Ok(None);
+    };
+    let text = text.trim();
+    Ok((!text.is_empty()).then(|| text.to_string()))
+}
+
+fn percent_decode(raw: &[u8]) -> Option<String> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'%' {
+            let hex = std::str::from_utf8(raw.get(i + 1..i + 3)?).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(raw[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 async fn api_publish(
     State(state): State<AppState>,
     client: Client,
@@ -142,23 +177,21 @@ async fn api_publish(
         user_agent: client.user_agent.clone(),
     };
     let promote = matches!(header_str(&headers, "x-publicserve-promote"), Some("true" | "1" | "yes"));
+    let title = text_header(&headers, "x-publicserve-title")?;
+    let entrypoint = text_header(&headers, "x-publicserve-entrypoint")?;
+    let message = text_header(&headers, "x-publicserve-message")?;
     let p = publish::publish(
         &state,
         &actor,
-        Target {
-            org_id: &token.org_id,
-            space_id: &token.space_id,
-            slug: &slug,
-            title: header_str(&headers, "x-publicserve-title"),
-        },
+        Target { org_id: &token.org_id, space_id: &token.space_id, slug: &slug, title: title.as_deref() },
         Upload {
             file,
             kind,
             filename: None,
-            entrypoint: header_str(&headers, "x-publicserve-entrypoint").map(str::to_string),
+            entrypoint,
             promote,
             notify: matches!(header_str(&headers, "x-publicserve-notify"), Some("true" | "1" | "yes"))
-                .then(|| header_str(&headers, "x-publicserve-message").unwrap_or("").chars().take(1000).collect()),
+                .then(|| message.unwrap_or_default().chars().take(1000).collect()),
         },
     )
     .await?;

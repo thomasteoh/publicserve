@@ -1,7 +1,8 @@
 # syntax=docker/dockerfile:1
 # Static musl build on distroless/static: no glibc, no OpenSSL, nothing to patch
 # but the binary itself. TLS is rustls, SQLite is bundled.
-FROM docker.io/library/rust:1-bookworm AS build
+# Base images are pinned by digest; Dependabot proposes updates.
+FROM docker.io/library/rust:1.100.1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86 AS build
 ARG TARGETARCH
 RUN apt-get update && apt-get install -y --no-install-recommends musl-tools && rm -rf /var/lib/apt/lists/*
 RUN case "${TARGETARCH:-amd64}" in \
@@ -12,7 +13,7 @@ RUN case "${TARGETARCH:-amd64}" in \
 WORKDIR /src
 
 # Build dependencies in their own layer so source edits don't rebuild them.
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml Cargo.lock build.rs ./
 RUN mkdir src && echo 'fn main() {}' > src/main.rs && touch src/lib.rs \
     && cargo build --release --locked --target "$(cat /rust-target)" \
     && rm -rf src
@@ -24,7 +25,7 @@ RUN touch src/main.rs src/lib.rs && cargo build --release --locked --target "$(c
     && install -D "target/$(cat /rust-target)/release/publicserve" /out/publicserve \
     && install -d -o 65532 -g 65532 /out/data
 
-FROM gcr.io/distroless/static-debian12:nonroot
+FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
 COPY --from=build /out/publicserve /usr/local/bin/publicserve
 COPY --from=build --chown=65532:65532 /out/data /data
 ENV PUBLICSERVE_DATA_DIR=/data \

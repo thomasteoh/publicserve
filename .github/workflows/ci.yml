@@ -2,15 +2,20 @@ name: CI
 
 on:
   push:
-    branches: ["**"]
+    # main and release tags run this through the release workflow, which only
+    # publishes an image if it passes.
+    branches-ignore: [main]
     tags-ignore: ["v*"]
   pull_request:
+  workflow_call:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  # github.workflow is the caller's name when the release workflow calls this,
+  # so the two never cancel each other.
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -20,11 +25,9 @@ jobs:
   check:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install  # the version in rust-toolchain.toml
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
@@ -34,12 +37,16 @@ jobs:
     env:
       DENY_VERSION: "0.22.2"
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install  # the version in rust-toolchain.toml
       - name: Install cargo-deny
         run: |
-          curl -sSfL "https://github.com/EmbarkStudios/cargo-deny/releases/download/${DENY_VERSION}/cargo-deny-${DENY_VERSION}-x86_64-unknown-linux-musl.tar.gz" \
-            | tar xz --strip-components=1 -C /usr/local/bin "cargo-deny-${DENY_VERSION}-x86_64-unknown-linux-musl/cargo-deny"
+          base="https://github.com/EmbarkStudios/cargo-deny/releases/download/${DENY_VERSION}"
+          file="cargo-deny-${DENY_VERSION}-x86_64-unknown-linux-musl.tar.gz"
+          curl -sSfLO "$base/$file" && curl -sSfLO "$base/$file.sha256"
+          # The release's checksum file names the tarball; check it before unpacking.
+          echo "$(cut -d' ' -f1 "$file.sha256")  $file" | sha256sum -c -
+          tar xzf "$file" --strip-components=1 -C /usr/local/bin "cargo-deny-${DENY_VERSION}-x86_64-unknown-linux-musl/cargo-deny"
       - name: cargo deny check
         run: |
           # Findings become annotations, which are readable without opening the log.
@@ -68,14 +75,14 @@ jobs:
       PUBLICSERVE_TEST_S3_ENDPOINT: http://127.0.0.1:8333
       PUBLICSERVE_TEST_AZURE_ENDPOINT: http://127.0.0.1:10000/devstoreaccount1
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install  # the version in rust-toolchain.toml
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Start SeaweedFS and Azurite
         run: |
-          docker run -d --network host chrislusf/seaweedfs:latest server -dir=/data -ip=127.0.0.1 -ip.bind=127.0.0.1 \
+          docker run -d --network host chrislusf/seaweedfs:4.56 server -dir=/data -ip=127.0.0.1 -ip.bind=127.0.0.1 \
             -master.port=19333 -volume.port=18081 -filer.port=18888 -s3 -s3.port=8333
-          docker run -d --network host mcr.microsoft.com/azure-storage/azurite:latest \
+          docker run -d --network host mcr.microsoft.com/azure-storage/azurite:3.38.0 \
             azurite-blob --blobHost 127.0.0.1 --blobPort 10000 --skipApiVersionCheck --loose
           for i in $(seq 1 30); do curl -fs -o /dev/null http://127.0.0.1:8333/ && break; sleep 2; done
           curl -fsS -X PUT http://127.0.0.1:8333/publicserve
@@ -86,10 +93,10 @@ jobs:
     # Drives a real browser against a dev server to check what report code can do.
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-node@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install  # the version in rust-toolchain.toml
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: "22"
       - name: Install Playwright
@@ -111,10 +118,10 @@ jobs:
   docker:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
-      - uses: docker/setup-buildx-action@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
       - name: Build image (amd64, not pushed)
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
           load: true

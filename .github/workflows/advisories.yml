@@ -1,0 +1,27 @@
+name: Advisories
+
+# New RustSec advisories arrive whether or not anyone pushes. Check main weekly.
+on:
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  deny:
+    runs-on: ubuntu-24.04
+    env:
+      DENY_VERSION: "0.22.2"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install cargo-deny
+        run: |
+          base="https://github.com/EmbarkStudios/cargo-deny/releases/download/${DENY_VERSION}"
+          file="cargo-deny-${DENY_VERSION}-x86_64-unknown-linux-musl.tar.gz"
+          curl -sSfLO "$base/$file" && curl -sSfLO "$base/$file.sha256"
+          echo "$(cut -d' ' -f1 "$file.sha256")  $file" | sha256sum -c -
+          tar xzf "$file" --strip-components=1 -C /usr/local/bin "cargo-deny-${DENY_VERSION}-x86_64-unknown-linux-musl/cargo-deny"
+      - run: rustup toolchain install  # the version in rust-toolchain.toml
+      - run: cargo deny --color never check advisories

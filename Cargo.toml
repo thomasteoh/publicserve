@@ -1,6 +1,6 @@
 [package]
 name = "publicserve"
-version = "0.1.0"
+version = "0.6.0"
 edition = "2024"
 description = "Self-hosted portal for HTML reports"
 license = "MIT"

@@ -16,6 +16,8 @@ confidence-threshold = 0.9
 [bans]
 multiple-versions = "allow"
 wildcards = "deny"
+# The image claims no OpenSSL: TLS is rustls. Keep it that way.
+deny = [{ name = "openssl-sys" }, { name = "openssl" }, { name = "native-tls" }]
 
 [sources]
 unknown-registry = "deny"

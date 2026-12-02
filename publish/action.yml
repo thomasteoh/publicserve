@@ -61,27 +61,38 @@ runs:
       run: |
         set -euo pipefail
         echo "::add-mask::$PS_TOKEN"
+        command -v jq >/dev/null || { echo "::error::This action needs jq on the runner"; exit 1; }
         [ -f "$PS_FILE" ] || { echo "::error::No file at $PS_FILE"; exit 1; }
         case "${PS_FILE,,}" in
           *.zip) ct=application/zip ;;
           *.html|*.htm) ct=text/html ;;
           *) echo "::error::$PS_FILE must be .html, .htm or .zip"; exit 1 ;;
         esac
+        # Outside the workspace, so nothing is left in the caller's checkout.
+        response=$(mktemp)
+        trap 'rm -f "$response"' EXIT
+        # Text headers go percent-encoded, so titles in any language arrive intact.
+        enc() { jq -rn --arg v "$1" '$v|@uri'; }
+        # Retries only when the connection is refused, before anything was sent,
+        # so a publish is never made twice.
         args=(-sS -X POST "${PS_URL%/}/api/v1/reports/${PS_SLUG}/versions"
+              --connect-timeout 30 --max-time 900 --retry 3 --retry-connrefused
               -H "Authorization: Bearer $PS_TOKEN" -H "Content-Type: $ct"
               -H "X-PublicServe-Promote: $PS_PROMOTE"
-              --data-binary "@$PS_FILE" -o response.json -w '%{http_code}')
-        [ -n "$PS_TITLE" ] && args+=(-H "X-PublicServe-Title: $PS_TITLE")
-        [ -n "$PS_ENTRY" ] && args+=(-H "X-PublicServe-Entrypoint: $PS_ENTRY")
+              --data-binary "@$PS_FILE" -o "$response" -w '%{http_code}')
+        [ -n "$PS_TITLE" ] && args+=(-H "X-PublicServe-Title-Encoded: $(enc "$PS_TITLE")")
+        [ -n "$PS_ENTRY" ] && args+=(-H "X-PublicServe-Entrypoint-Encoded: $(enc "$PS_ENTRY")")
         [ "$PS_NOTIFY" = "true" ] && args+=(-H "X-PublicServe-Notify: true")
-        [ -n "$PS_MESSAGE" ] && args+=(-H "X-PublicServe-Message: $PS_MESSAGE")
+        [ -n "$PS_MESSAGE" ] && args+=(-H "X-PublicServe-Message-Encoded: $(enc "$PS_MESSAGE")")
         status=$(curl "${args[@]}")
         if [ "$status" != "201" ]; then
-          echo "::error::PublicServe returned HTTP $status: $(jq -r '.error // .' response.json 2>/dev/null || cat response.json)"
+          detail=$(jq -r '.error // empty' "$response" 2>/dev/null || true)
+          # A proxy's HTML error page isn't worth printing whole.
+          [ -n "$detail" ] || detail=$(head -c 300 "$response" | tr -d '\r' | tr '\n' ' ')
+          echo "::error::PublicServe returned HTTP $status: $detail"
           exit 1
         fi
-        jq -r '.warnings[]? | "::warning::" + .' response.json
-        echo "version-id=$(jq -r .version_id response.json)" >> "$GITHUB_OUTPUT"
-        echo "url=$(jq -r .url response.json)" >> "$GITHUB_OUTPUT"
-        echo "Published $(jq -r '.file_count' response.json) files: $(jq -r .url response.json)" >> "$GITHUB_STEP_SUMMARY"
-        rm -f response.json
+        jq -r '.warnings[]? | "::warning::" + .' "$response"
+        echo "version-id=$(jq -r .version_id "$response")" >> "$GITHUB_OUTPUT"
+        echo "url=$(jq -r .url "$response")" >> "$GITHUB_OUTPUT"
+        echo "Published $(jq -r '.file_count' "$response") files: $(jq -r .url "$response")" >> "$GITHUB_STEP_SUMMARY"

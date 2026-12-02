@@ -55,6 +55,15 @@ Fixes from the December 2026 security review. Migrations run on start-up; no con
 - `rotate-keys --revoke-old`, for a key that may have been exposed, stops every API token and share link made under earlier keys.
 - Docs no longer say org admins can verify exports offline; that needs the master key.
 
+### Releases and CI
+- Release images are only built after the full CI suite passes, including tag builds, which used to skip it. A tag must match the version in `Cargo.toml`. Release runs for a branch go one at a time, in order, so `:edge` can't end up on an older commit.
+- Every architecture is scanned before tagging (only amd64 was). Registry credentials go to the scanner through the environment.
+- Actions are pinned to commit SHAs, base images to digests, the Rust toolchain to a version (`rust-toolchain.toml`), and CI service images to versions. Dependabot proposes updates. The cargo-deny download is checksum-checked.
+- A weekly job checks main for new RustSec advisories. `deny.toml` bans OpenSSL crates.
+- `Cargo.toml` carries the real version, so `--version` and the startup log are right.
+- Local builds pick up new migrations (`build.rs`).
+- API titles, entry pages and messages accept UTF-8, or percent-encoding in `-Encoded` headers; undecodable values are refused instead of silently dropped. The publish action encodes them, keeps its response file outside the workspace, sets timeouts, retries only refused connections, and checks for `jq`. Pin it to a release tag.
+
 ### Rate limits
 - Every `X-Forwarded-For` header is read, not just the first, and hops with ports parse. A proxy that adds its own header line can no longer let a client choose the address it's limited and audited by.
 - IPv6 clients are limited per /64, so a subscriber can't get fresh limits by changing address.
