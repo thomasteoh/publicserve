@@ -70,7 +70,7 @@
   <tr><td><code>PUBLICSERVE_MAIL_FROM</code></td><td>yes</td><td>From address, such as <code>PublicServe &lt;reports@example.com&gt;</code></td></tr>
   <tr><td><code>PUBLICSERVE_DATA_DIR</code></td><td>no</td><td>Default <code>/data</code></td></tr>
   <tr><td><code>PUBLICSERVE_LISTEN</code></td><td>no</td><td>Default <code>0.0.0.0:8080</code></td></tr>
-  <tr><td><code>PUBLICSERVE_TRUSTED_PROXIES</code></td><td>no</td><td>Comma-separated CIDRs whose <code>X-Forwarded-For</code> is believed. Without it, the audit log records the proxy's address</td></tr>
+  <tr><td><code>PUBLICSERVE_TRUSTED_PROXIES</code></td><td>no</td><td>Comma-separated CIDRs whose <code>X-Forwarded-For</code> is believed. Set it whenever there's a reverse proxy: without it every visitor shares the proxy's address, so the sign-in rate limits apply to everyone at once, and the audit log records the proxy. The server logs a warning when it sees this</td></tr>
   <tr><td><code>PUBLICSERVE_AUDIT_IP</code></td><td>no</td><td><code>full</code> (default), <code>truncated</code> to /24 and /48, or <code>none</code></td></tr>
   <tr><td><code>PUBLICSERVE_CONTENT_ALLOWED_HOSTS</code></td><td>no</td><td>https origins every organisation's reports may load from. Org admins can add their own</td></tr>
   <tr><td><code>PUBLICSERVE_PLATFORM_AUDIT_RETENTION_DAYS</code></td><td>no</td><td>Days of platform audit history (sign-ins, admin changes) to keep. Default 730, at least 90, 0 keeps everything</td></tr>

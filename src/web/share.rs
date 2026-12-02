@@ -369,6 +369,21 @@ struct LinkForm {
     pin: Option<String>,
 }
 
+/// Shortest passcode accepted. Guesses are limited per link, but a passcode is
+/// still the only thing between a forwarded link and the report.
+pub const MIN_PASSCODE: usize = 8;
+/// Wrong passcodes, from any address, before a link locks for `PASSCODE_LOCK_SECS`.
+const PASSCODE_FAILURES: i64 = 10;
+const PASSCODE_LOCK_SECS: i64 = 15 * 60;
+
+/// Runs Argon2 on a blocking thread, a couple at a time: each run takes about
+/// 19 MiB, so a flood of guesses mustn't run them all at once.
+async fn argon2_slot<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> anyhow::Result<T> {
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let _permit = SLOTS.acquire().await?;
+    Ok(tokio::task::spawn_blocking(f).await?)
+}
+
 pub fn hash_passcode(passcode: &str) -> anyhow::Result<String> {
     let salt = SaltString::generate(&mut OsRng);
     Ok(Argon2::default().hash_password(passcode.as_bytes(), &salt).map_err(|e| anyhow::anyhow!("{e}"))?.to_string())
@@ -407,8 +422,8 @@ async fn create_link(
     if sh.link_passcode_required && passcode.is_none() {
         return Err(bad("This organisation requires a passcode on share links."));
     }
-    if passcode.is_some_and(|p| p.chars().count() < 4) {
-        return Err(bad("Passcodes need at least 4 characters."));
+    if passcode.is_some_and(|p| p.chars().count() < MIN_PASSCODE) {
+        return Err(bad(format!("Passcodes need at least {MIN_PASSCODE} characters.")));
     }
     let max_views: Option<i64> = match f.max_views.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
         None => None,
@@ -419,7 +434,10 @@ async fn create_link(
     } else {
         None
     };
-    let passcode_hash = passcode.map(hash_passcode).transpose()?;
+    let passcode_hash = match passcode.map(str::to_string) {
+        Some(p) => Some(argon2_slot(move || hash_passcode(&p)).await??),
+        None => None,
+    };
 
     let id = new_id();
     let prefix = random_alnum(8);
@@ -620,6 +638,19 @@ async fn render_link(state: &AppState, link: &LiveLink) -> AppResult<Response> {
     ))
 }
 
+fn locked_out() -> Response {
+    let mut r = (
+        axum::http::StatusCode::TOO_MANY_REQUESTS,
+        ui::message_page(
+            "Too many wrong passcodes",
+            "This link is paused for a few minutes after too many wrong passcodes. Try again later, or ask whoever sent it.",
+        ),
+    )
+        .into_response();
+    r.headers_mut().insert("x-robots-tag", HeaderValue::from_static("noindex, nofollow"));
+    r
+}
+
 fn passcode_form(token: &str, wrong: bool) -> Response {
     noindex(
         ui::shell(
@@ -644,7 +675,7 @@ fn passcode_form(token: &str, wrong: bool) -> Response {
 }
 
 async fn link_view(State(state): State<AppState>, client: Client, Path(token): Path<String>) -> AppResult<Response> {
-    let ip = client.ip.map(|i| i.to_string()).unwrap_or_default();
+    let ip = &client.rate_key;
     if !state.limiter.allow(&format!("link-ip:{ip}"), 120, PASSCODE_WINDOW) {
         return Err(AppError::TooManyRequests);
     }
@@ -668,14 +699,39 @@ async fn link_passcode(
 ) -> AppResult<Response> {
     let Ok(link) = resolve_token(&state, &token).await else { return Ok(dead_link()) };
     let Some(hash) = link.passcode_hash.as_deref() else { return render_link(&state, &link).await };
-    let ip = client.ip.map(|i| i.to_string()).unwrap_or_default();
+    let ip = &client.rate_key;
     if !state.limiter.allow(&format!("link-pass:{}:{ip}", link.id), 5, PASSCODE_WINDOW) {
         return Err(AppError::TooManyRequests);
     }
+    let locked: Option<i64> = sqlx::query_scalar("SELECT passcode_locked_until FROM share_links WHERE id = ?")
+        .bind(&link.id)
+        .fetch_one(&state.db.r)
+        .await?;
+    if locked.is_some_and(|t| t > now()) {
+        return Ok(locked_out());
+    }
     let attempt = f.passcode.trim().to_string();
     let phc = hash.to_string();
-    let ok = tokio::task::spawn_blocking(move || verify_passcode(&attempt, &phc)).await.map_err(anyhow::Error::from)?;
+    let ok = argon2_slot(move || verify_passcode(&attempt, &phc)).await?;
+    if ok {
+        sqlx::query("UPDATE share_links SET passcode_failures = 0 WHERE id = ? AND passcode_failures > 0")
+            .bind(&link.id)
+            .execute(&state.db.w)
+            .await?;
+    }
     if !ok {
+        // Counted per link, whatever address the guesses come from.
+        sqlx::query(
+            "UPDATE share_links SET passcode_locked_until = CASE WHEN passcode_failures + 1 >= ? THEN ? ELSE passcode_locked_until END, \
+             passcode_failures = CASE WHEN passcode_failures + 1 >= ? THEN 0 ELSE passcode_failures + 1 END \
+             WHERE id = ?",
+        )
+        .bind(PASSCODE_FAILURES)
+        .bind(now() + PASSCODE_LOCK_SECS)
+        .bind(PASSCODE_FAILURES)
+        .bind(&link.id)
+        .execute(&state.db.w)
+        .await?;
         let actor = audit::Actor {
             kind: "link",
             id: Some(link.id.clone()),

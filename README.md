@@ -15,10 +15,11 @@ docker run -d --name publicserve -p 8080:8080 -v publicserve:/data \
   -e PUBLICSERVE_BOOTSTRAP_ADMIN_EMAIL=you@example.com \
   -e PUBLICSERVE_SMTP_URL='smtps://user:pass@smtp.example.com:465' \
   -e PUBLICSERVE_MAIL_FROM='PublicServe <reports@example.com>' \
+  -e PUBLICSERVE_TRUSTED_PROXIES=172.16.0.0/12 \
   ghcr.io/OWNER/publicserve:latest
 ```
 
-Put it behind a TLS reverse proxy. Keep the master key somewhere other than the volume: lose it and the content is unreadable. Every variable also accepts `NAME_FILE` for Docker or Kubernetes secrets. The full list is in PRD section 4.
+Put it behind a TLS reverse proxy, and set `PUBLICSERVE_TRUSTED_PROXIES` to the proxy's address range. Without it every visitor shares the proxy's address, and its sign-in rate limits, and the server logs a warning saying so. Keep the master key somewhere other than the volume: lose it and the content is unreadable. Every variable also accepts `NAME_FILE` for Docker or Kubernetes secrets. The full list is in PRD section 4.
 
 Sign in at `/login` with the bootstrap address. You become platform admin. Create an organisation and name its first admin, who then adds members, creates spaces and issues publish tokens.
 

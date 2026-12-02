@@ -48,6 +48,14 @@ pub async fn status(state: &AppState, user_id: &str) -> sqlx::Result<(bool, bool
     .await
 }
 
+/// Second-step guesses are limited per session, so one stolen link can't lock
+/// the real person out, and per person, so many sessions can't add up to a
+/// brute force.
+fn mfa_allowed(state: &AppState, user: &CurrentUser) -> bool {
+    state.limiter.allow(&format!("mfa-session:{}", user.session_id), 6, WINDOW)
+        && state.limiter.allow(&format!("mfa:{}", user.id), 30, WINDOW)
+}
+
 /// How long a secret shown for enrolment stays confirmable.
 const ENROL_TTL_SECS: i64 = 15 * 60;
 
@@ -177,7 +185,7 @@ async fn check(
     if !pending {
         return Ok(Redirect::to("/").into_response());
     }
-    if !state.limiter.allow(&format!("mfa:{}", user.id), 6, WINDOW) {
+    if !mfa_allowed(&state, &user) {
         return Err(AppError::TooManyRequests);
     }
     let mut tx = state.db.w.begin().await?;
@@ -283,7 +291,7 @@ async fn confirm_enrolment(
     Form(f): Form<CodeForm>,
 ) -> AppResult<Markup> {
     user.check_csrf(&f.csrf)?;
-    if !state.limiter.allow(&format!("mfa:{}", user.id), 6, WINDOW) {
+    if !mfa_allowed(&state, &user) {
         return Err(AppError::TooManyRequests);
     }
     let mut tx = state.db.w.begin().await?;
@@ -346,7 +354,7 @@ async fn disable(
     if required {
         return Err(bad("Your organisation requires two-step sign-in for your role, so it can't be turned off."));
     }
-    if !state.limiter.allow(&format!("mfa:{}", user.id), 6, WINDOW) {
+    if !mfa_allowed(&state, &user) {
         return Err(AppError::TooManyRequests);
     }
     let mut tx = state.db.w.begin().await?;
@@ -373,7 +381,7 @@ async fn new_codes(
     Form(f): Form<CodeForm>,
 ) -> AppResult<Markup> {
     user.check_csrf(&f.csrf)?;
-    if !state.limiter.allow(&format!("mfa:{}", user.id), 6, WINDOW) {
+    if !mfa_allowed(&state, &user) {
         return Err(AppError::TooManyRequests);
     }
     let mut tx = state.db.w.begin().await?;

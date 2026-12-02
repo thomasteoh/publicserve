@@ -1116,3 +1116,45 @@ async fn run_now_asks_the_scheduler_instead_of_running_in_the_request() {
     assert!(next <= publicserve::db::now());
     assert_eq!(last, None, "not run inline");
 }
+
+#[tokio::test]
+async fn passcode_guessing_from_many_addresses_locks_the_link() {
+    let t = TestApp::with_config(|c| c.trusted_proxies = vec!["127.0.0.0/8".parse().unwrap()]).await;
+    let mut w = world(&t).await;
+    publish_html(&t, &mut w.carol).await;
+    set_sharing(&t, &mut w.ada, false, "", true, false).await;
+    let csrf = t.csrf(&mut w.ada).await;
+    let r = t
+        .post(
+            &mut w.ada,
+            "/o/acme/s/finance/r/q3/links",
+            &[("_csrf", &csrf), ("label", "x"), ("days", "7"), ("passcode", "1234")],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "short passcodes are refused");
+    let link = make_link(&t, &mut w.ada, &[("passcode", "blue-heron")]).await;
+    let guess = |n: usize, code: &'static str| {
+        let link = link.clone();
+        let t = &t;
+        async move {
+            let body = serde_urlencoded(&[("passcode", code)]);
+            t.send(
+                &mut Browser::default(),
+                Request::post(&link)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .header(header::ORIGIN, BASE)
+                    .header("x-forwarded-for", format!("198.51.100.{n}"))
+                    .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 40000)))),
+                Body::from(body),
+            )
+            .await
+        }
+    };
+    // Ten addresses, one wrong guess each: under every per-address limit.
+    for n in 0..10 {
+        assert_eq!(guess(n, "wrong-guess").await.status, StatusCode::OK);
+    }
+    let r = guess(50, "blue-heron").await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "locked even for the right passcode");
+    assert!(r.text().contains("Too many wrong passcodes"));
+}

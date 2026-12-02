@@ -55,6 +55,14 @@ Fixes from the December 2026 security review. Migrations run on start-up; no con
 - `rotate-keys --revoke-old`, for a key that may have been exposed, stops every API token and share link made under earlier keys.
 - Docs no longer say org admins can verify exports offline; that needs the master key.
 
+### Rate limits
+- Every `X-Forwarded-For` header is read, not just the first, and hops with ports parse. A proxy that adds its own header line can no longer let a client choose the address it's limited and audited by.
+- IPv6 clients are limited per /64, so a subscriber can't get fresh limits by changing address.
+- The limiter keeps each key's own window (a busy one-minute key could reset fifteen-minute passcode and second-step counters) and has a hard size bound.
+- The server warns when requests arrive through an untrusted proxy; the README example sets `PUBLICSERVE_TRUSTED_PROXIES`.
+- Share-link passcodes need eight characters. Ten wrong guesses from any mix of addresses pause the link for 15 minutes. Argon2 runs at most two at a time.
+- Second-step codes are limited per session (6 per 15 minutes) as well as per person (30), so someone with a stolen link can't lock the real person out.
+
 ### Erasure and personal data
 - Erasing someone also removes their authenticator, recovery codes and sign-in provider links, clears their name and note from queued update emails, records the removal in each org's audit log, and the account can't be re-enabled. The migration removes these for accounts already erased.
 - The platform audit chain now has retention: `PUBLICSERVE_PLATFORM_AUDIT_RETENTION_DAYS`, default 730 days.

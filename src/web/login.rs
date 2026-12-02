@@ -84,7 +84,7 @@ pub async fn request(
     jar: CookieJar,
     Form(f): Form<LoginForm>,
 ) -> AppResult<Response> {
-    let ip_key = format!("login-ip:{}", client.ip.map(|i| i.to_string()).unwrap_or_default());
+    let ip_key = format!("login-ip:{}", client.rate_key);
     if !state.limiter.allow(&ip_key, 20, WINDOW) {
         return Err(AppError::TooManyRequests);
     }
@@ -197,7 +197,7 @@ pub async fn verify(
     jar: CookieJar,
     Form(f): Form<VerifyForm>,
 ) -> AppResult<Response> {
-    let ip_key = format!("verify-ip:{}", client.ip.map(|i| i.to_string()).unwrap_or_default());
+    let ip_key = format!("verify-ip:{}", client.rate_key);
     if !state.limiter.allow(&ip_key, 30, WINDOW) {
         return Err(AppError::TooManyRequests);
     }
@@ -405,7 +405,7 @@ async fn begin_oidc(
 ) -> AppResult<Response> {
     let id = id.to_string();
     let p = provider(state, &id)?;
-    let ip_key = format!("oidc-ip:{}", client.ip.map(|i| i.to_string()).unwrap_or_default());
+    let ip_key = format!("oidc-ip:{}", client.rate_key);
     if !state.limiter.allow(&ip_key, 30, WINDOW) {
         return Err(AppError::TooManyRequests);
     }
