@@ -309,35 +309,61 @@ pub async fn export_user(state: &AppState, user_id: &str) -> anyhow::Result<Valu
     }))
 }
 
-/// Why an account can't be erased yet, if anything.
-pub async fn erasure_blocker(state: &AppState, user_id: &str) -> anyhow::Result<Option<String>> {
+/// Why an account can't be erased yet, if anything. Runs inside the erasure's
+/// write transaction so two admins erasing each other can't both pass, and
+/// counts only admins who can still sign in.
+async fn erasure_blocker(conn: &mut sqlx::SqliteConnection, user_id: &str) -> sqlx::Result<Option<String>> {
     let last_admin_of: Option<String> = sqlx::query_scalar(
         "SELECT o.name FROM org_members m JOIN orgs o ON o.id = m.org_id WHERE m.user_id = ?1 AND m.role = 'admin' \
-         AND (SELECT COUNT(*) FROM org_members m2 WHERE m2.org_id = m.org_id AND m2.role = 'admin') = 1 LIMIT 1",
+         AND NOT EXISTS (SELECT 1 FROM org_members m2 JOIN users u2 ON u2.id = m2.user_id \
+                         WHERE m2.org_id = m.org_id AND m2.role = 'admin' AND m2.user_id <> ?1 AND u2.status <> 'disabled') \
+         LIMIT 1",
     )
     .bind(user_id)
-    .fetch_optional(&state.db.r)
+    .fetch_optional(&mut *conn)
     .await?;
     if let Some(org) = last_admin_of {
         return Ok(Some(format!("This account is the only admin of {org}. Make someone else an admin first.")));
     }
     let last_platform: bool = sqlx::query_scalar(
-        "SELECT is_platform_admin = 1 AND (SELECT COUNT(*) FROM users WHERE is_platform_admin = 1 AND status = 'active') = 1 \
-         FROM users WHERE id = ?",
+        "SELECT is_platform_admin = 1 AND NOT EXISTS (SELECT 1 FROM users u2 WHERE u2.is_platform_admin = 1 \
+                AND u2.status = 'active' AND u2.id <> ?1) \
+         FROM users WHERE id = ?1",
     )
     .bind(user_id)
-    .fetch_one(&state.db.r)
+    .fetch_one(&mut *conn)
     .await?;
     Ok(last_platform.then(|| "This is the only platform admin. Add another platform admin first.".to_string()))
 }
 
-/// Removes a person's account details, memberships, shares and sessions. Audit
-/// events stay until retention removes them (build plan D4); the account row
-/// stays, without the email or name, so those events still resolve to an id.
-pub async fn erase_user(state: &AppState, actor: &Actor, user_id: &str) -> anyhow::Result<()> {
+/// Removes a person's account details, memberships, shares, sessions, second
+/// factors and sign-in provider links. Returns why it couldn't, having changed
+/// nothing, if erasing would leave an org or the instance without an admin.
+/// Audit events stay until retention removes them (build plan D4); the account
+/// row stays, without the email or name, so those events still resolve to an id.
+pub async fn erase_user(state: &AppState, actor: &Actor, user_id: &str) -> anyhow::Result<Option<String>> {
     let mut tx = state.db.w.begin().await?;
+    if let Some(why) = erasure_blocker(&mut tx, user_id).await? {
+        return Ok(Some(why));
+    }
     let email: String =
         sqlx::query_scalar("SELECT email FROM users WHERE id = ?").bind(user_id).fetch_one(&mut *tx).await?;
+    // Each org the person leaves records it in its own log.
+    let orgs: Vec<(String, String)> = sqlx::query_as("SELECT org_id, role FROM org_members WHERE user_id = ?")
+        .bind(user_id)
+        .fetch_all(&mut *tx)
+        .await?;
+    for (org_id, role) in &orgs {
+        audit::append(
+            &mut tx,
+            &state.keys,
+            actor,
+            Event::ok(org_id, "member.removed")
+                .target("user", user_id)
+                .detail(json!({"role": role, "reason": "erasure"})),
+        )
+        .await?;
+    }
     for sql in [
         "DELETE FROM org_members WHERE user_id = ?",
         "DELETE FROM space_members WHERE user_id = ?",
@@ -345,6 +371,9 @@ pub async fn erase_user(state: &AppState, actor: &Actor, user_id: &str) -> anyho
         "DELETE FROM subscriptions WHERE user_id = ?",
         "DELETE FROM sessions WHERE user_id = ?",
         "DELETE FROM mail_queue WHERE user_id = ?",
+        "DELETE FROM user_totp WHERE user_id = ?",
+        "DELETE FROM recovery_codes WHERE user_id = ?",
+        "DELETE FROM user_identities WHERE user_id = ?",
     ] {
         sqlx::query(sql).bind(user_id).execute(&mut *tx).await?;
     }
@@ -357,6 +386,39 @@ pub async fn erase_user(state: &AppState, actor: &Actor, user_id: &str) -> anyho
     .execute(&mut *tx)
     .await?;
     audit::append(&mut tx, &state.keys, actor, Event::ok(PLATFORM, "user.erased").target("user", user_id)).await?;
+    tx.commit().await?;
+    Ok(None)
+}
+
+/// Makes an account platform admin from the command line, for when no platform
+/// admin can sign in. The bootstrap email only works once, so this is the way
+/// back in. Creates the account if needed and re-enables it if disabled, but
+/// refuses erased accounts.
+pub async fn recover_platform_admin(db: &crate::db::Db, keys: &crate::crypto::Keys, email: &str) -> anyhow::Result<()> {
+    let email = crate::auth::normalise_email(email).ok_or_else(|| anyhow::anyhow!("that email doesn't look right"))?;
+    anyhow::ensure!(!email.ends_with("@erased.invalid"), "erased accounts can't be used again");
+    let mut tx = db.w.begin().await?;
+    let (u, _) = crate::auth::ensure_user(&mut tx, &email).await?;
+    sqlx::query(
+        "UPDATE users SET is_platform_admin = 1, \
+         status = CASE WHEN last_login_at IS NULL THEN 'invited' ELSE 'active' END WHERE id = ?",
+    )
+    .bind(&u.id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("UPDATE instance SET bootstrapped_at = COALESCE(bootstrapped_at, ?) WHERE id = 1")
+        .bind(now())
+        .execute(&mut *tx)
+        .await?;
+    audit::append(
+        &mut tx,
+        keys,
+        &Actor::system(),
+        Event::ok(PLATFORM, "platform.admin_added")
+            .target("user", &u.id)
+            .detail(json!({"email": email, "via": "command line"})),
+    )
+    .await?;
     tx.commit().await?;
     Ok(())
 }

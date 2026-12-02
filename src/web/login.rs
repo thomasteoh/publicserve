@@ -40,8 +40,8 @@ pub async fn form(State(state): State<AppState>, MaybeUser(user): MaybeUser, jar
     if user.is_some() {
         return Ok(Redirect::to("/").into_response());
     }
-    let admin_exists = auth::active_platform_admin_exists(&state.db.r).await?;
-    let unconfigured = !admin_exists && state.cfg.bootstrap_admin_email.is_none();
+    let pending = auth::bootstrap_pending(&state.db.r).await?;
+    let unconfigured = pending && state.cfg.bootstrap_admin_email.is_none();
     let jar = jar.add(auth::cookie(&state, login_cookie_name(&state), random_token(), Some(LOGIN_TTL_SECS)));
     let body = ui::shell(
         "Sign in",
@@ -55,7 +55,7 @@ pub async fn form(State(state): State<AppState>, MaybeUser(user): MaybeUser, jar
                         "No platform admin exists yet and PUBLICSERVE_BOOTSTRAP_ADMIN_EMAIL isn't set, so nobody can sign in. "
                         "Set it and restart the container."
                     }
-                } @else if !admin_exists {
+                } @else if pending {
                     div.notice { "First start. Sign in with the bootstrap admin address to become the platform admin." }
                 }
                 @for provider in &state.cfg.oidc {
@@ -112,14 +112,10 @@ pub async fn request(
     }
 
     let mut tx = state.db.w.begin().await?;
-    let admin_exists: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users WHERE is_platform_admin = 1 AND status = 'active')")
-            .fetch_one(&mut *tx)
-            .await?;
-    let eligible = if admin_exists {
-        auth::user_by_email(&mut tx, &email).await?.is_some_and(|u| u.status != "disabled")
-    } else {
+    let eligible = if bootstrap_open(&mut tx).await? {
         state.cfg.bootstrap_admin_email.as_deref() == Some(email.as_str())
+    } else {
+        auth::user_by_email(&mut tx, &email).await?.is_some_and(|u| u.status != "disabled")
     };
     if !eligible {
         tx.rollback().await?;
@@ -285,24 +281,32 @@ pub async fn verify(
     Ok((jar, Redirect::to("/")).into_response())
 }
 
-/// The account an authenticated email belongs to: existing and not disabled, or
-/// the bootstrap admin while no platform admin exists.
+/// Whether the instance is still waiting for its first platform admin. Once the
+/// bootstrap email has signed in, it never works that way again, even if every
+/// platform admin is later removed: `publicserve add-platform-admin` recovers.
+async fn bootstrap_open(tx: &mut sqlx::SqliteConnection) -> sqlx::Result<bool> {
+    sqlx::query_scalar("SELECT bootstrapped_at IS NULL FROM instance WHERE id = 1").fetch_one(tx).await
+}
+
+/// The account an authenticated email belongs to: existing and not disabled,
+/// or the bootstrap admin before the instance has one. Nobody else gets in
+/// until then, by any sign-in method.
 async fn resolve_user(
     tx: &mut sqlx::SqliteConnection,
     state: &AppState,
     client: &Client,
     email: &str,
 ) -> AppResult<Option<auth::UserRow>> {
-    let admin_exists: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users WHERE is_platform_admin = 1 AND status = 'active')")
-            .fetch_one(&mut *tx)
-            .await?;
-    if !admin_exists && state.cfg.bootstrap_admin_email.as_deref() == Some(email) {
+    if bootstrap_open(&mut *tx).await? {
+        if state.cfg.bootstrap_admin_email.as_deref() != Some(email) {
+            return Ok(None);
+        }
         let (u, _) = auth::ensure_user(&mut *tx, email).await?;
         sqlx::query("UPDATE users SET is_platform_admin = 1, status = 'active' WHERE id = ?")
             .bind(&u.id)
             .execute(&mut *tx)
             .await?;
+        sqlx::query("UPDATE instance SET bootstrapped_at = ? WHERE id = 1").bind(now()).execute(&mut *tx).await?;
         let actor = Actor {
             kind: "user",
             id: Some(u.id.clone()),

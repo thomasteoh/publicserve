@@ -48,7 +48,8 @@ async fn index(State(state): State<AppState>, user: CurrentUser, Path(slug): Pat
     } else {
         sqlx::query_as(
             "SELECT s.slug, s.name, sm.role, (SELECT COUNT(*) FROM reports r WHERE r.space_id = s.id AND r.archived_at IS NULL) \
-             FROM spaces s JOIN space_members sm ON sm.space_id = s.id AND sm.user_id = ? WHERE s.org_id = ? ORDER BY s.name",
+             FROM spaces s JOIN space_members sm ON sm.space_id = s.id AND sm.user_id = ?1 \
+             WHERE s.org_id = ?2 AND NOT EXISTS (SELECT 1 FROM org_members a WHERE a.org_id = ?2 AND a.user_id = ?1 AND a.role = 'auditor') ORDER BY s.name",
         )
     }
     .bind(&user.id)
@@ -209,6 +210,7 @@ async fn members(State(state): State<AppState>, user: CurrentUser, Path(slug): P
                     }
                 }
             }
+            p.muted { "Making someone an auditor, or removing them, also takes them out of their spaces and ends any reports shared with them here." }
             div.card {
                 h2 { "Add a member" }
                 p.muted { "They'll get an email inviting them to sign in. Members only see the spaces you add them to; auditors see the audit log and no content." }
@@ -287,11 +289,41 @@ struct RoleForm {
     role: String,
 }
 
-async fn admin_count(conn: &mut sqlx::SqliteConnection, org_id: &str) -> sqlx::Result<i64> {
-    sqlx::query_scalar("SELECT COUNT(*) FROM org_members WHERE org_id = ? AND role = 'admin'")
-        .bind(org_id)
-        .fetch_one(conn)
-        .await
+/// Admins who can still sign in. A disabled admin can't stand in for the last one.
+pub(crate) async fn admin_count(conn: &mut sqlx::SqliteConnection, org_id: &str) -> sqlx::Result<i64> {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM org_members m JOIN users u ON u.id = m.user_id \
+         WHERE m.org_id = ? AND m.role = 'admin' AND u.status <> 'disabled'",
+    )
+    .bind(org_id)
+    .fetch_one(conn)
+    .await
+}
+
+/// Removes someone's space memberships and shared reports in an org, returning
+/// how many of each went. Used when they leave the org or become an auditor.
+pub(crate) async fn drop_content_access(
+    conn: &mut sqlx::SqliteConnection,
+    org_id: &str,
+    user_id: &str,
+) -> sqlx::Result<(u64, u64)> {
+    let spaces = sqlx::query(
+        "DELETE FROM space_members WHERE user_id = ? AND space_id IN (SELECT id FROM spaces WHERE org_id = ?)",
+    )
+    .bind(user_id)
+    .bind(org_id)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    let grants = sqlx::query(
+        "DELETE FROM report_grants WHERE user_id = ? AND report_id IN (SELECT id FROM reports WHERE org_id = ?)",
+    )
+    .bind(user_id)
+    .bind(org_id)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    Ok((spaces, grants))
 }
 
 async fn set_role(
@@ -323,13 +355,16 @@ async fn set_role(
         .bind(&user_id)
         .execute(&mut *tx)
         .await?;
+    // Auditors can't read content, so their spaces and shares go with the change.
+    let (spaces, grants) =
+        if f.role == "auditor" { drop_content_access(&mut tx, &org.id, &user_id).await? } else { (0, 0) };
     audit::append(
         &mut tx,
         &state.keys,
         &user.actor(&client),
-        Event::ok(&org.id, "member.role_changed")
-            .target("user", &user_id)
-            .detail(json!({"from": current, "to": f.role})),
+        Event::ok(&org.id, "member.role_changed").target("user", &user_id).detail(json!({
+            "from": current, "to": f.role, "spaces_removed": spaces, "shares_removed": grants,
+        })),
     )
     .await?;
     tx.commit().await?;
@@ -356,11 +391,7 @@ async fn remove_member(
     if current == "admin" && admin_count(&mut tx, &org.id).await? <= 1 {
         return Err(bad("That's the last admin. Make someone else an admin first."));
     }
-    sqlx::query("DELETE FROM space_members WHERE user_id = ? AND space_id IN (SELECT id FROM spaces WHERE org_id = ?)")
-        .bind(&user_id)
-        .bind(&org.id)
-        .execute(&mut *tx)
-        .await?;
+    let (spaces, grants) = drop_content_access(&mut tx, &org.id, &user_id).await?;
     sqlx::query("DELETE FROM org_members WHERE org_id = ? AND user_id = ?")
         .bind(&org.id)
         .bind(&user_id)
@@ -370,7 +401,9 @@ async fn remove_member(
         &mut tx,
         &state.keys,
         &user.actor(&client),
-        Event::ok(&org.id, "member.removed").target("user", &user_id).detail(json!({"role": current})),
+        Event::ok(&org.id, "member.removed")
+            .target("user", &user_id)
+            .detail(json!({"role": current, "spaces_removed": spaces, "shares_removed": grants})),
     )
     .await?;
     tx.commit().await?;

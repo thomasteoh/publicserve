@@ -230,10 +230,9 @@ pub async fn ensure_user(conn: &mut SqliteConnection, email: &str) -> sqlx::Resu
     Ok((UserRow { id, email: email.into(), status: "invited".into(), is_platform_admin: false }, true))
 }
 
-pub async fn active_platform_admin_exists(pool: &sqlx::SqlitePool) -> sqlx::Result<bool> {
-    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users WHERE is_platform_admin = 1 AND status = 'active')")
-        .fetch_one(pool)
-        .await
+/// True until the bootstrap admin has signed in for the first time.
+pub async fn bootstrap_pending(pool: &sqlx::SqlitePool) -> sqlx::Result<bool> {
+    sqlx::query_scalar("SELECT bootstrapped_at IS NULL FROM instance WHERE id = 1").fetch_one(pool).await
 }
 
 pub fn invite_mail(state: &AppState, to: &str, what: &str) -> crate::mail::Outgoing {

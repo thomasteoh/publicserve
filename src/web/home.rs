@@ -259,10 +259,9 @@ pub async fn delete_account(
     if !f.confirm.trim().eq_ignore_ascii_case(&user.email) {
         return Err(AppError::BadRequest("That isn't your email address, so nothing was deleted.".into()));
     }
-    if let Some(why) = crate::governance::erasure_blocker(&state, &user.id).await? {
+    if let Some(why) = crate::governance::erase_user(&state, &user.actor(&client), &user.id).await? {
         return Err(AppError::BadRequest(why));
     }
-    crate::governance::erase_user(&state, &user.actor(&client), &user.id).await?;
     let jar = jar.add(crate::auth::removal(&state, crate::auth::session_cookie_name(&state)));
     Ok((jar, ui::message_page("Account deleted", "Your account details have been removed and you've been signed out."))
         .into_response())

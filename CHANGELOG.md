@@ -2,6 +2,24 @@
 
 PublicServe follows semantic versioning. Database migrations run on start-up and only move forward, so upgrading is safe and downgrading isn't: restore a backup instead. Until 1.0, minor versions may change configuration; the notes say when.
 
+## Unreleased
+
+Fixes from the December 2026 security review. One migration; no configuration changes.
+
+### Roles
+- Making a member an auditor now takes them out of their spaces and ends their shared reports. Before, they kept reading content. The migration cleans up existing auditors, and the access rule ignores space and share rows for auditors regardless.
+- Removing someone from an org now ends the reports shared with them there, not only their space roles.
+- Platform admins can no longer make themselves, or another platform admin, an org admin, and can't promote an existing member. Existing org admins are emailed when the platform side adds an admin.
+- Disabled admins no longer count as an org's or the instance's remaining admin. Last-admin checks for removal, disabling and erasure run inside the change's transaction, so two admins can't remove each other at once.
+
+### Sign-in
+- The bootstrap address only works for the first sign-in. Previously it became platform admin again whenever no active platform admin existed. `publicserve add-platform-admin EMAIL` is the recovery path. Before the bootstrap, provider sign-in is limited to the bootstrap address too.
+- Each view of the authenticator setup page shows a new key tied to that session, valid for 15 minutes. A key seen in another session can't be the one someone enrols.
+- Only a confirmed authenticator passes the second step or issues recovery codes. Turning two-step sign-in off and getting new recovery codes are now rate limited.
+
+### Erasure
+- Erasing someone also removes their authenticator, recovery codes and sign-in provider links, records the removal in each org's audit log, and the account can't be re-enabled. The migration removes these for accounts already erased.
+
 ## 0.6.0
 
 Sign-in and search. All optional; nothing changes until an operator configures a provider or an org turns a setting on.

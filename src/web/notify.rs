@@ -77,7 +77,7 @@ async fn toggle(
             let row: Option<String> = sqlx::query_scalar(
                 "SELECT s.org_id FROM spaces s JOIN org_members m ON m.org_id = s.org_id AND m.user_id = ?1 \
                  JOIN orgs o ON o.id = s.org_id AND o.status = 'active' \
-                 WHERE s.id = ?2 AND (m.role = 'admin' OR EXISTS (SELECT 1 FROM space_members sm WHERE sm.space_id = s.id AND sm.user_id = ?1))",
+                 WHERE s.id = ?2 AND (m.role = 'admin' OR (m.role <> 'auditor' AND EXISTS (SELECT 1 FROM space_members sm WHERE sm.space_id = s.id AND sm.user_id = ?1)))",
             )
             .bind(&user.id)
             .bind(&scope_id)

@@ -86,7 +86,7 @@ Every secret can come from `NAME` or from a file at `NAME_FILE`, for Docker and 
 |---|---|---|
 | `PUBLICSERVE_BASE_URL` | yes | Public URL, used in emails, CSRF origin checks and CSP |
 | `PUBLICSERVE_MASTER_KEY` | yes | 32 random bytes, base64. Root of every key in section 10. `publicserve gen-key` prints one |
-| `PUBLICSERVE_BOOTSTRAP_ADMIN_EMAIL` | first start | The only address that can sign in while no platform admin exists |
+| `PUBLICSERVE_BOOTSTRAP_ADMIN_EMAIL` | first start | The only address that can sign in before the first platform admin exists. Ignored after that |
 | `PUBLICSERVE_SMTP_URL` | yes, unless dev | `smtps://user:pass@host:465` or `smtp://...:587` (STARTTLS) |
 | `PUBLICSERVE_MAIL_FROM` | yes, unless dev | From address |
 | `PUBLICSERVE_DATA_DIR` | no | Default `/data` |
@@ -120,7 +120,7 @@ The bootstrap admin, plus anyone they promote. A platform admin can:
 - promote and demote other platform admins (never the last one)
 - read the platform audit chain, which records all of the above
 
-A platform admin **can't** see spaces, report titles, members below admin, or content in any organisation. The admin pages show counts only. If the platform admin also needs to read an org's reports, an org admin has to add them as a member, and that addition goes in the org's own audit log. The point is that the people who run the box and the people who own the data are different people, and the org can see when that line gets crossed.
+A platform admin **can't** see spaces, report titles, members below admin, or content in any organisation. The admin pages show counts only. If the platform admin also needs to read an org's reports, an org admin has to add them as a member, and that addition goes in the org's own audit log. The platform side can add further org admins but never a platform admin, never by promoting an existing member, and the org's current admins are emailed when it happens. The point is that the people who run the box and the people who own the data are different people, and the org can see when that line gets crossed.
 
 Suspending an org stops its members signing in to it and stops its tokens publishing. Nothing gets deleted.
 
@@ -167,7 +167,7 @@ Browser binding: `/login` sets a short-lived `__Host-ps_login` cookie holding a 
 
 ### Bootstrap
 
-While the database has no active platform admin, only `PUBLICSERVE_BOOTSTRAP_ADMIN_EMAIL` can request a link. Its first successful sign-in creates that user as platform admin and closes the bootstrap path. If the variable is unset and no admin exists, the login page says so and nobody can sign in. There's no window where a stranger can register first.
+Until the instance has had a platform admin, only `PUBLICSERVE_BOOTSTRAP_ADMIN_EMAIL` can sign in, by link or provider. Its first successful sign-in creates that user as platform admin and closes the bootstrap path for good (`instance.bootstrapped_at`). If every platform admin is later lost, `publicserve add-platform-admin EMAIL` recovers from the command line. If the variable is unset and no admin exists, the login page says so and nobody can sign in. There's no window where a stranger can register first.
 
 ### Invitations
 

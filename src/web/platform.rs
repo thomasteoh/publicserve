@@ -237,6 +237,9 @@ async fn set_user_status(
             .fetch_optional(&mut *tx)
             .await?;
     let (email, current, last_login) = row.ok_or(AppError::NotFound)?;
+    if email.ends_with("@erased.invalid") {
+        return Err(bad("That account was erased and can't be used again."));
+    }
     let (new_status, action) = match f.status.as_str() {
         "disabled" => ("disabled", "platform.user_disabled"),
         // A re-enabled account goes back to invited if they never signed in.
@@ -247,6 +250,9 @@ async fn set_user_status(
         return Ok(Redirect::to(&format!("/admin/users?email={email}")).into_response());
     }
     sqlx::query("UPDATE users SET status = ? WHERE id = ?").bind(new_status).bind(&user_id).execute(&mut *tx).await?;
+    if new_status == "disabled" && active_platform_admins(&mut tx).await? == 0 {
+        return Err(bad("That would leave no platform admin who can sign in."));
+    }
     if new_status == "disabled" {
         sqlx::query("UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL")
             .bind(now())
@@ -377,22 +383,34 @@ async fn grant_admin(
     if u.status == "disabled" {
         return Err(bad(format!("{email} is disabled.")));
     }
+    // Platform admins run the instance, not the organisations on it. Only an
+    // org's own admins can let one in, from the org's members page.
+    let platform_admin: bool = sqlx::query_scalar("SELECT is_platform_admin = 1 FROM users WHERE id = ?")
+        .bind(&u.id)
+        .fetch_one(&mut *conn)
+        .await?;
+    if platform_admin {
+        return Err(bad("Platform admins can't make themselves or each other organisation admins. \
+             An admin of the organisation can add them from its members page."));
+    }
     let prior: Option<String> = sqlx::query_scalar("SELECT role FROM org_members WHERE org_id = ? AND user_id = ?")
         .bind(org_id)
         .bind(&u.id)
         .fetch_optional(&mut *conn)
         .await?;
-    sqlx::query(
-        "INSERT INTO org_members (org_id, user_id, role, added_at, added_by) VALUES (?, ?, 'admin', ?, ?) \
-         ON CONFLICT (org_id, user_id) DO UPDATE SET role = 'admin'",
-    )
-    .bind(org_id)
-    .bind(&u.id)
-    .bind(now())
-    .bind(actor.id.as_deref().unwrap_or("system"))
-    .execute(&mut *conn)
-    .await?;
-    let detail = json!({"email": email, "role": "admin", "previous_role": prior, "new_user": created});
+    if let Some(role) = prior {
+        return Err(bad(format!(
+            "{email} is already in this organisation as {role}. Its admins can change their role."
+        )));
+    }
+    sqlx::query("INSERT INTO org_members (org_id, user_id, role, added_at, added_by) VALUES (?, ?, 'admin', ?, ?)")
+        .bind(org_id)
+        .bind(&u.id)
+        .bind(now())
+        .bind(actor.id.as_deref().unwrap_or("system"))
+        .execute(&mut *conn)
+        .await?;
+    let detail = json!({"email": email, "role": "admin", "new_user": created});
     audit::append(
         &mut *conn,
         &state.keys,
@@ -410,6 +428,14 @@ async fn grant_admin(
     )
     .await?;
     Ok(())
+}
+
+/// Platform admins who can sign in. Read inside the write transaction, so two
+/// admins removing each other at once can't both succeed.
+pub(crate) async fn active_platform_admins(conn: &mut SqliteConnection) -> sqlx::Result<i64> {
+    sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE is_platform_admin = 1 AND status = 'active'")
+        .fetch_one(conn)
+        .await
 }
 
 async fn load_org(state: &AppState, id: &str) -> AppResult<(String, String, String)> {
@@ -604,9 +630,30 @@ async fn add_admin(
     let email = auth::normalise_email(&f.email).ok_or_else(|| bad("That email doesn't look right."))?;
     let (_, name, _) = load_org(&state, &id).await?;
     let mut tx = state.db.w.begin().await?;
+    let existing: Vec<String> = sqlx::query_scalar(
+        "SELECT u.email FROM org_members m JOIN users u ON u.id = m.user_id \
+         WHERE m.org_id = ? AND m.role = 'admin' AND u.status <> 'disabled'",
+    )
+    .bind(&id)
+    .fetch_all(&mut *tx)
+    .await?;
     grant_admin(&mut tx, &state, &user.actor(&client), &id, &email).await?;
     tx.commit().await?;
     state.mailer.send_in_background(auth::invite_mail(&state, &email, &format!("{name} (as organisation admin)")));
+    // Admins added from the platform side are worth a second look by the people
+    // who already run the org.
+    for to in existing {
+        state.mailer.send_in_background(crate::mail::Outgoing {
+            to,
+            subject: format!("A new admin was added to {name} on PublicServe"),
+            body: format!(
+                "A platform admin ({}) made {email} an admin of {name}.\n\n\
+                 If you didn't expect this, check the organisation's members and audit log:\n{}\n",
+                user.email,
+                state.cfg.url("/")
+            ),
+        });
+    }
     Ok(Redirect::to(&format!("/admin/orgs/{id}")).into_response())
 }
 
@@ -626,10 +673,7 @@ async fn remove_admin(
     user.require_platform_admin()?;
     user.check_csrf(&f.csrf)?;
     let mut tx = state.db.w.begin().await?;
-    let admins: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM org_members WHERE org_id = ? AND role = 'admin'")
-        .bind(&id)
-        .fetch_one(&mut *tx)
-        .await?;
+    let admins = super::org::admin_count(&mut tx, &id).await?;
     let is_admin: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM org_members WHERE org_id = ? AND user_id = ? AND role = 'admin')",
     )
@@ -643,14 +687,10 @@ async fn remove_admin(
     if admins <= 1 {
         return Err(bad("That's the organisation's last admin. Invite another admin first."));
     }
+    let (spaces, grants) = super::org::drop_content_access(&mut tx, &id, &user_id).await?;
     sqlx::query("DELETE FROM org_members WHERE org_id = ? AND user_id = ?")
         .bind(&id)
         .bind(&user_id)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("DELETE FROM space_members WHERE user_id = ? AND space_id IN (SELECT id FROM spaces WHERE org_id = ?)")
-        .bind(&user_id)
-        .bind(&id)
         .execute(&mut *tx)
         .await?;
     let actor = user.actor(&client);
@@ -661,7 +701,15 @@ async fn remove_admin(
         Event::ok(PLATFORM, "platform.org_admin_removed").target("user", &user_id).detail(json!({"org": id})),
     )
     .await?;
-    audit::append(&mut tx, &state.keys, &actor, Event::ok(&id, "member.removed").target("user", &user_id)).await?;
+    audit::append(
+        &mut tx,
+        &state.keys,
+        &actor,
+        Event::ok(&id, "member.removed")
+            .target("user", &user_id)
+            .detail(json!({"role": "admin", "spaces_removed": spaces, "shares_removed": grants})),
+    )
+    .await?;
     tx.commit().await?;
     Ok(Redirect::to(&format!("/admin/orgs/{id}")).into_response())
 }
@@ -677,6 +725,9 @@ async fn add_platform_admin(
     let email = auth::normalise_email(&f.email).ok_or_else(|| bad("That email doesn't look right."))?;
     let mut tx = state.db.w.begin().await?;
     let (u, _) = auth::ensure_user(&mut tx, &email).await?;
+    if u.status == "disabled" {
+        return Err(bad(format!("{email} is disabled. Enable the account first.")));
+    }
     sqlx::query("UPDATE users SET is_platform_admin = 1 WHERE id = ?").bind(&u.id).execute(&mut *tx).await?;
     audit::append(
         &mut tx,
@@ -710,6 +761,9 @@ async fn remove_platform_admin(
         .rows_affected();
     if n == 0 {
         return Err(AppError::NotFound);
+    }
+    if active_platform_admins(&mut tx).await? == 0 {
+        return Err(bad("That would leave no platform admin who can sign in."));
     }
     audit::append(
         &mut tx,
@@ -837,10 +891,9 @@ async fn erase_user(
     if !exists {
         return Err(AppError::NotFound);
     }
-    if let Some(why) = crate::governance::erasure_blocker(&state, &user_id).await? {
+    if let Some(why) = crate::governance::erase_user(&state, &user.actor(&client), &user_id).await? {
         return Err(bad(why));
     }
-    crate::governance::erase_user(&state, &user.actor(&client), &user_id).await?;
     Ok(ui::message_page("Erased", "The account's email, name, memberships, shares and sessions are gone.")
         .into_response())
 }

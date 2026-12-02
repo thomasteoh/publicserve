@@ -43,16 +43,17 @@
 <p class="lead">Two kinds of admin. Platform admins run the instance and its organisations. Org admins run everything inside one organisation.</p>
 
 <h2>Platform admins</h2>
-<p>The first platform admin is the bootstrap address. Add others on the platform admin page. You can't remove yourself, so there's always at least one.</p>
+<p>The first platform admin is the bootstrap address. Add others on the platform admin page. You can't remove yourself, and PublicServe refuses any removal or disabling that would leave no platform admin who can sign in.</p>
 <h3>Create an organisation</h3>
 <p>Give it a name, a URL slug and the email of its first admin. They get an invitation email and become an org admin when they first sign in. An org must always have at least one admin, so you can't remove the last one; invite a replacement first.</p>
 <h3>What you can and can't see</h3>
 <p>You see each organisation's name, status, member count and admins. You can't see its spaces, reports, ordinary members or audit log. If you need to read an org's reports, ask one of its admins to add you as a member. That addition is recorded in the org's own audit log, so the org can see it happened.</p>
+<p>You can add further admins to an organisation, but not yourself or another platform admin, and not someone who's already a member (their admins change roles). When you add one, the existing admins get an email saying who did it.</p>
 <h3>Delete an organisation</h3>
 <p>Scheduling deletion gives a 14-day grace period. The organisation's admins are emailed and see a warning on its page, so they can export the audit log. You can cancel at any time before then. When the period ends, PublicServe removes the organisation's reports, its encryption key and its audit log, and keeps a record of the deletion in the platform audit log. Because the encryption key goes, backups of its report files can't be read either.</p>
 
 <h3>Erase a person</h3>
-<p>From <strong>Find a user</strong>, <strong>Erase</strong> removes someone's email, name, memberships, shares and sessions. Their past actions stay in organisations' audit logs until retention removes them, because those records exist to show what happened. People can also download their own data and delete their account from their account page.</p>
+<p>From <strong>Find a user</strong>, <strong>Erase</strong> removes someone's email, name, memberships, shares, sessions, authenticator, recovery codes and sign-in provider links. Each organisation they belonged to records the removal in its own audit log, and an erased account can't be re-enabled. Their past actions stay in organisations' audit logs until retention removes them, because those records exist to show what happened. People can also download their own data and delete their account from their account page.</p>
 
 <h3>Reset someone's two-step sign-in</h3>
 <p>If someone loses the phone with their authenticator app and has no recovery codes left, look them up under <strong>Find a user</strong> and choose <strong>Reset two-step sign-in</strong>. It removes their authenticator and recovery codes and signs them out. Confirm who's asking before you do it, since this is how an attacker would try to get past the second step.</p>
@@ -72,7 +73,7 @@
   <tr><td>member</td><td>See only the spaces they've been added to, with the role they have there</td></tr>
   <tr><td>auditor</td><td>Read and export the audit log. Can't see spaces or content</td></tr>
 </table>
-<p>Adding someone sends them an invitation email. They accept by signing in. Removing a member takes away their space roles too and ends their access on their next request.</p>
+<p>Adding someone sends them an invitation email. They accept by signing in. Removing a member, or making them an auditor, takes them out of every space and ends any reports shared with them in the org, from their next request. Admins who are disabled don't count towards the org's last admin.</p>
 
 <h3>Spaces</h3>
 <p>Spaces are closed: only people you add, and org admins, know a space exists. Add org members to a space with one of three roles.</p>

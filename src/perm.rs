@@ -81,6 +81,8 @@ pub async fn space_ctx(pool: &SqlitePool, user_id: &str, org_slug: &str, space_s
     .fetch_optional(pool)
     .await?;
     let (id, slug, name, role) = row.ok_or(AppError::NotFound)?;
+    // Auditors read the audit log, not content.
+    let role = role.filter(|_| org.role != "auditor");
     let ctx = SpaceCtx { org, id, slug, name, role };
     if ctx.can_read() { Ok(ctx) } else { Err(AppError::NotFound) }
 }
@@ -95,15 +97,17 @@ pub struct ReadableVersion {
 
 /// The SQL condition for "user `u` can read report `r` right now": org admin, a
 /// member of the report's space, or an unexpired grant on an unarchived report.
+/// Auditors of the org never qualify, whatever rows are left behind.
 /// Every read path uses this, so enforcement and listings can't disagree. A macro
 /// so queries stay compile-time strings.
 #[macro_export]
 macro_rules! can_read_report {
     () => {
         "( EXISTS (SELECT 1 FROM org_members m WHERE m.org_id = r.org_id AND m.user_id = u.id \
-                   AND (m.role = 'admin' OR EXISTS (SELECT 1 FROM space_members sm WHERE sm.space_id = r.space_id AND sm.user_id = u.id))) \
+                   AND (m.role = 'admin' OR (m.role <> 'auditor' AND EXISTS (SELECT 1 FROM space_members sm WHERE sm.space_id = r.space_id AND sm.user_id = u.id)))) \
            OR (r.archived_at IS NULL AND EXISTS (SELECT 1 FROM report_grants g WHERE g.report_id = r.id AND g.user_id = u.id \
-                   AND (g.expires_at IS NULL OR g.expires_at > unixepoch()))) )"
+                   AND (g.expires_at IS NULL OR g.expires_at > unixepoch())) \
+               AND NOT EXISTS (SELECT 1 FROM org_members a WHERE a.org_id = r.org_id AND a.user_id = u.id AND a.role = 'auditor')) )"
     };
 }
 
@@ -152,7 +156,7 @@ pub async fn readable_report(
         "SELECT r.id, r.org_id, o.slug AS org_slug, o.name AS org_name, r.space_id, s.slug AS space_slug, r.slug, r.title, \
            r.current_version_id, \
            EXISTS (SELECT 1 FROM org_members m WHERE m.org_id = r.org_id AND m.user_id = u.id \
-                   AND (m.role = 'admin' OR EXISTS (SELECT 1 FROM space_members sm WHERE sm.space_id = r.space_id AND sm.user_id = u.id))) AS via_space \
+                   AND (m.role = 'admin' OR (m.role <> 'auditor' AND EXISTS (SELECT 1 FROM space_members sm WHERE sm.space_id = r.space_id AND sm.user_id = u.id)))) AS via_space \
          FROM reports r JOIN spaces s ON s.id = r.space_id \
          JOIN orgs o ON o.id = r.org_id AND o.status = 'active' \
          JOIN users u ON u.id = ? AND u.status = 'active' \

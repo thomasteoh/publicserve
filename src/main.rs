@@ -46,6 +46,9 @@ enum Cmd {
     /// Move to a new master key. Set PUBLICSERVE_MASTER_KEY to the new key and
     /// PUBLICSERVE_MASTER_KEY_PREVIOUS to the current one, with the server stopped.
     RotateKeys,
+    /// Make EMAIL a platform admin, creating the account if needed. For when no
+    /// platform admin can sign in; the bootstrap email only works once.
+    AddPlatformAdmin { email: String },
 }
 
 #[tokio::main]
@@ -61,6 +64,13 @@ async fn main() -> anyhow::Result<()> {
         Cmd::Backup { path } => backup(path).await,
         Cmd::StoreMigrate { to } => store_migrate(&to).await,
         Cmd::RotateKeys => rotate_keys().await,
+        Cmd::AddPlatformAdmin { email } => {
+            let db = db::open(&data_dir()).await?;
+            let keys = ring_from_db(&db).await?;
+            publicserve::governance::recover_platform_admin(&db, &keys, &email).await?;
+            println!("{email} is a platform admin. They can sign in with an email link.");
+            Ok(())
+        }
     }
 }
 

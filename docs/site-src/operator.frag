@@ -24,7 +24,7 @@
   <tr><th>Variable</th><th>Required</th><th>Purpose</th></tr>
   <tr><td><code>PUBLICSERVE_BASE_URL</code></td><td>yes</td><td>The public <code>https://</code> URL</td></tr>
   <tr><td><code>PUBLICSERVE_MASTER_KEY</code></td><td>yes</td><td>32 random bytes, base64. Generate with <code>publicserve gen-key</code></td></tr>
-  <tr><td><code>PUBLICSERVE_BOOTSTRAP_ADMIN_EMAIL</code></td><td>first start</td><td>The only address that can sign in while no platform admin exists</td></tr>
+  <tr><td><code>PUBLICSERVE_BOOTSTRAP_ADMIN_EMAIL</code></td><td>first start</td><td>The only address that can sign in before the first platform admin exists. Ignored after that</td></tr>
   <tr><td><code>PUBLICSERVE_SMTP_URL</code></td><td>yes</td><td><code>smtps://user:pass@host:465</code>, or <code>smtp://…:587</code> for STARTTLS</td></tr>
   <tr><td><code>PUBLICSERVE_MAIL_FROM</code></td><td>yes</td><td>From address, such as <code>PublicServe &lt;reports@example.com&gt;</code></td></tr>
   <tr><td><code>PUBLICSERVE_DATA_DIR</code></td><td>no</td><td>Default <code>/data</code></td></tr>
@@ -96,7 +96,7 @@ caddy reverse-proxy --from example-reports.net --to publicserve:8080</pre>
 </ol>
 
 <h2>First sign-in</h2>
-<p>Open <code>/login</code> and enter the bootstrap address. Your first sign-in makes you the platform admin, and from then on the bootstrap variable does nothing. If every platform admin is later removed or disabled, the bootstrap address can sign in again to recover.</p>
+<p>Open <code>/login</code> and enter the bootstrap address. Your first sign-in makes you the platform admin, and from then on the bootstrap variable does nothing, even if every platform admin is later removed or disabled. To recover from that, run <code>publicserve add-platform-admin you@example.com</code> in the container. It makes that address a platform admin (creating the account if needed) and records it in the platform audit log.</p>
 
 <h2>Backups</h2>
 <p>Back up three things: the database, the report files, and the master key. The database lives on the volume, and so do the report files unless you've moved them to S3 or Azure, in which case use that service's own versioning or backup. The key must not live on the volume.</p>

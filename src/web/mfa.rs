@@ -48,28 +48,31 @@ pub async fn status(state: &AppState, user_id: &str) -> sqlx::Result<(bool, bool
     .await
 }
 
-/// An unconfirmed secret for enrolment, made if there isn't one.
-async fn pending_secret(state: &AppState, user_id: &str) -> AppResult<Vec<u8>> {
-    let row: Option<(Vec<u8>, Option<i64>)> =
-        sqlx::query_as("SELECT secret_ct, enabled_at FROM user_totp WHERE user_id = ?")
-            .bind(user_id)
-            .fetch_optional(&state.db.r)
-            .await?;
-    match row {
-        Some((_, Some(_))) => Err(bad("An authenticator is already set up.")),
-        Some((ct, None)) => Ok(state.keys.open_mfa(user_id, &ct)?),
-        None => {
-            let secret = mfa::new_secret().to_vec();
-            sqlx::query("INSERT INTO user_totp (user_id, secret_ct, key_version, created_at) VALUES (?,?,?,?)")
-                .bind(user_id)
-                .bind(state.keys.seal_mfa(user_id, &secret))
-                .bind(state.keys.version)
-                .bind(now())
-                .execute(&state.db.w)
-                .await?;
-            Ok(secret)
-        }
+/// How long a secret shown for enrolment stays confirmable.
+const ENROL_TTL_SECS: i64 = 15 * 60;
+
+/// A fresh secret for enrolment, owned by this session. Every view of the page
+/// replaces the last one, so a secret someone else saw (from a stolen link, say)
+/// can never become the one the person ends up enrolling.
+async fn pending_secret(state: &AppState, user: &CurrentUser) -> AppResult<Vec<u8>> {
+    let secret = mfa::new_secret().to_vec();
+    let n = sqlx::query(
+        "INSERT INTO user_totp (user_id, secret_ct, key_version, created_at, session_id) VALUES (?1,?2,?3,?4,?5) \
+         ON CONFLICT (user_id) DO UPDATE SET secret_ct = ?2, key_version = ?3, created_at = ?4, session_id = ?5, last_step = 0 \
+         WHERE user_totp.enabled_at IS NULL",
+    )
+    .bind(&user.id)
+    .bind(state.keys.seal_mfa(&user.id, &secret))
+    .bind(state.keys.version)
+    .bind(now())
+    .bind(&user.session_id)
+    .execute(&state.db.w)
+    .await?
+    .rows_affected();
+    if n == 0 {
+        return Err(bad("An authenticator is already set up."));
     }
+    Ok(secret)
 }
 
 fn enrolment(user: &CurrentUser, secret: &[u8], required: bool) -> Markup {
@@ -97,7 +100,7 @@ async fn challenge(State(state): State<AppState>, PendingUser(user, pending): Pe
     }
     let (enrolled, required) = status(&state, &user.id).await?;
     if !enrolled {
-        let secret = pending_secret(&state, &user.id).await?;
+        let secret = pending_secret(&state, &user).await?;
         return Ok(ui::shell("Set up two-step sign-in", Some(&user), "narrow", enrolment(&user, &secret, required))
             .into_response());
     }
@@ -145,10 +148,13 @@ async fn accept(
         .rows_affected();
         return Ok((used == 1).then_some("recovery_code"));
     }
-    let row: Option<(Vec<u8>, i64)> = sqlx::query_as("SELECT secret_ct, last_step FROM user_totp WHERE user_id = ?")
-        .bind(user_id)
-        .fetch_optional(&mut *tx)
-        .await?;
+    // Only a confirmed authenticator counts. A secret still being set up
+    // proves nothing until confirm_enrolment accepts it.
+    let row: Option<(Vec<u8>, i64)> =
+        sqlx::query_as("SELECT secret_ct, last_step FROM user_totp WHERE user_id = ? AND enabled_at IS NOT NULL")
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await?;
     let Some((ct, last)) = row else { return Ok(None) };
     let secret = state.keys.open_mfa(user_id, &ct)?;
     let Some(step) = mfa::verify(&secret, code, now() as u64, last as u64) else { return Ok(None) };
@@ -253,12 +259,17 @@ async fn confirm_enrolment(
         return Err(AppError::TooManyRequests);
     }
     let mut tx = state.db.w.begin().await?;
-    let row: Option<(Vec<u8>, Option<i64>)> =
-        sqlx::query_as("SELECT secret_ct, enabled_at FROM user_totp WHERE user_id = ?")
-            .bind(&user.id)
-            .fetch_optional(&mut *tx)
-            .await?;
-    let Some((ct, None)) = row else { return Err(bad("Start setting up from your account page.")) };
+    let row: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT secret_ct FROM user_totp WHERE user_id = ? AND enabled_at IS NULL AND session_id = ? AND created_at > ?",
+    )
+    .bind(&user.id)
+    .bind(&user.session_id)
+    .bind(now() - ENROL_TTL_SECS)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(ct) = row else {
+        return Err(bad("That setup has expired or was restarted somewhere else. Start again from your account page."));
+    };
     let secret = state.keys.open_mfa(&user.id, &ct)?;
     let Some(step) = mfa::verify(&secret, &f.code, now() as u64, 0) else {
         return Err(bad("That code didn't match. Scan the code again and enter the newest 6 digits."));
@@ -292,7 +303,7 @@ async fn enrol_page(State(state): State<AppState>, user: CurrentUser) -> AppResu
     if enrolled {
         return Err(bad("Two-step sign-in is already on."));
     }
-    let secret = pending_secret(&state, &user.id).await?;
+    let secret = pending_secret(&state, &user).await?;
     Ok(ui::shell("Set up two-step sign-in", Some(&user), "narrow", enrolment(&user, &secret, required)))
 }
 
@@ -306,6 +317,9 @@ async fn disable(
     let (_, required) = status(&state, &user.id).await?;
     if required {
         return Err(bad("Your organisation requires two-step sign-in for your role, so it can't be turned off."));
+    }
+    if !state.limiter.allow(&format!("mfa:{}", user.id), 6, WINDOW) {
+        return Err(AppError::TooManyRequests);
     }
     let mut tx = state.db.w.begin().await?;
     if accept(&mut tx, &state, &user.id, &f.code, &f.recovery).await?.is_none() {
@@ -331,6 +345,9 @@ async fn new_codes(
     Form(f): Form<CodeForm>,
 ) -> AppResult<Markup> {
     user.check_csrf(&f.csrf)?;
+    if !state.limiter.allow(&format!("mfa:{}", user.id), 6, WINDOW) {
+        return Err(AppError::TooManyRequests);
+    }
     let mut tx = state.db.w.begin().await?;
     if accept(&mut tx, &state, &user.id, &f.code, "").await?.is_none() {
         return Err(bad("Enter a current code to get new recovery codes."));

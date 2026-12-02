@@ -19,15 +19,15 @@ Chain `platform` holds sign-in and platform admin events. Each organisation has 
 | `platform.org_renamed` | platform | org | `from`, `to` |
 | `platform.org_suspended`, `platform.org_reactivated` | platform | org | |
 | `platform.org_admin_added`, `platform.org_admin_removed` | platform | user | `org` |
-| `platform.admin_added`, `platform.admin_removed` | platform | user | |
+| `platform.admin_added`, `platform.admin_removed` | platform | user | `email`; `via` is `command line` for `add-platform-admin` |
 | `platform.user_disabled`, `platform.user_enabled` | platform | user | `email` |
 | `platform.job_run` | platform | | `job`. Manual runs only |
 | `user.display_name_changed` | platform | user | `to` |
 | `org.created`, `org.renamed`, `org.suspended`, `org.reactivated` | org | org | |
 | `org.settings_changed` | org | org | `setting`, `from`, `to`. Records changes that keep less history carry `severity: high` |
 | `member.added` | org | user | `email`, `role`, `new_user` |
-| `member.role_changed` | org | user | `from`, `to` |
-| `member.removed` | org | user | |
+| `member.role_changed` | org | user | `from`, `to`, `spaces_removed`, `shares_removed` (non-zero when someone becomes an auditor) |
+| `member.removed` | org | user | `role`, `spaces_removed`, `shares_removed`; `reason` is `erasure` when the account was erased |
 | `space.created` | org | space | `slug`, `name` |
 | `space.renamed` | org | space | `from`, `to` |
 | `space.deleted` | org | space | `slug`, `name` |
