@@ -163,15 +163,34 @@ pub async fn enqueue(
 
 /// The `notify` job: sends pending emails. Permission is checked now, not when
 /// queued, so someone who lost access in between gets nothing.
+/// Delivery attempts before a notification is given up on. With the backoff in
+/// `retry_delay`, the last one is about a day after the first.
+#[macro_export]
+macro_rules! max_attempts {
+    () => {
+        "8"
+    };
+}
+pub use max_attempts;
+
+/// Seconds to wait after the `attempts`th failure: 4 minutes, then 16, then
+/// about an hour, then every 4 to 6 hours.
+pub(crate) fn retry_delay(attempts: i64) -> i64 {
+    (60 * 4i64.pow(attempts.clamp(1, 6) as u32)).min(6 * 3600)
+}
+
 pub async fn drain(state: &AppState) -> anyhow::Result<String> {
-    let pending: Vec<(String, String, String, String, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT q.id, q.user_id, u.email, q.version_id, q.sender_label, q.message FROM mail_queue q \
-         JOIN users u ON u.id = q.user_id WHERE q.sent_at IS NULL AND q.attempts < 5 ORDER BY q.created_at LIMIT 200",
-    )
+    let pending: Vec<(String, String, String, String, Option<String>, Option<String>, i64)> = sqlx::query_as(concat!(
+        "SELECT q.id, q.user_id, u.email, q.version_id, q.sender_label, q.message, q.attempts FROM mail_queue q \
+             JOIN users u ON u.id = q.user_id WHERE q.sent_at IS NULL AND q.next_attempt_at <= unixepoch() \
+             AND q.attempts < ",
+        max_attempts!(),
+        " ORDER BY q.created_at LIMIT 200"
+    ))
     .fetch_all(&state.db.r)
     .await?;
     let (mut sent, mut skipped, mut failed) = (0, 0, 0);
-    for (id, user_id, email, version_id, sender, message) in pending {
+    for (id, user_id, email, version_id, sender, message, attempts) in pending {
         let Some(v) = crate::perm::readable_version(&state.db.r, &user_id, &version_id).await? else {
             sqlx::query("UPDATE mail_queue SET sent_at = ?, last_error = 'no access at send time' WHERE id = ?")
                 .bind(now())
@@ -181,24 +200,38 @@ pub async fn drain(state: &AppState) -> anyhow::Result<String> {
             skipped += 1;
             continue;
         };
-        let (title, org): (String, String) =
-            sqlx::query_as("SELECT r.title, o.name FROM reports r JOIN orgs o ON o.id = r.org_id WHERE r.id = ?")
-                .bind(&v.report_id)
-                .fetch_one(&state.db.r)
-                .await?;
-        let mut body =
-            format!("{} published a new version of \"{title}\" in {org}.\n\n", sender.as_deref().unwrap_or("Someone"));
-        if let Some(m) = &message {
-            body.push_str(m);
-            body.push_str("\n\n");
-        }
-        body.push_str(&format!(
-            "Read it: {}\n\nYou're getting this because you follow this report or its space, or the publisher \
-             notified everyone who can read it. To stop following, open the report and choose Unfollow.\n",
-            state.cfg.url(&format!("/r/{}", v.report_id))
-        ));
-        let result =
-            state.mailer.send(crate::mail::Outgoing { to: email, subject: format!("Updated: {title}"), body }).await;
+        let (title, org, member): (String, String, bool) = sqlx::query_as(
+            "SELECT r.title, o.name, EXISTS (SELECT 1 FROM org_members m WHERE m.org_id = r.org_id AND m.user_id = ?) \
+             FROM reports r JOIN orgs o ON o.id = r.org_id WHERE r.id = ?",
+        )
+        .bind(&user_id)
+        .bind(&v.report_id)
+        .fetch_one(&state.db.r)
+        .await?;
+        let link = state.cfg.url(&format!("/r/{}", v.report_id));
+        let footer = "You're getting this because you follow this report or its space, or the publisher \
+                      notified everyone who can read it. To stop following, open the report and choose Unfollow.\n";
+        // People outside the org, reading through a share, get no title, org name or
+        // publisher's note: email passes through servers neither side controls, and
+        // titles can be sensitive. Signing in shows them everything.
+        let (subject, body) = if member {
+            let mut body = format!(
+                "{} published a new version of \"{title}\" in {org}.\n\n",
+                sender.as_deref().unwrap_or("Someone")
+            );
+            if let Some(m) = &message {
+                body.push_str(m);
+                body.push_str("\n\n");
+            }
+            body.push_str(&format!("Read it: {link}\n\n{footer}"));
+            (format!("Updated: {title}"), body)
+        } else {
+            (
+                "A report shared with you has been updated".to_string(),
+                format!("A report shared with you on PublicServe has a new version.\n\nRead it: {link}\n\n{footer}"),
+            )
+        };
+        let result = state.mailer.send(crate::mail::Outgoing { to: email, subject, body }).await;
         match result {
             Ok(()) => {
                 sqlx::query("UPDATE mail_queue SET sent_at = ?, attempts = attempts + 1 WHERE id = ?")
@@ -209,11 +242,14 @@ pub async fn drain(state: &AppState) -> anyhow::Result<String> {
                 sent += 1;
             }
             Err(e) => {
-                sqlx::query("UPDATE mail_queue SET attempts = attempts + 1, last_error = ? WHERE id = ?")
-                    .bind(e.to_string())
-                    .bind(&id)
-                    .execute(&state.db.w)
-                    .await?;
+                sqlx::query(
+                    "UPDATE mail_queue SET attempts = attempts + 1, last_error = ?, next_attempt_at = ? WHERE id = ?",
+                )
+                .bind(e.to_string())
+                .bind(now() + retry_delay(attempts + 1))
+                .bind(&id)
+                .execute(&state.db.w)
+                .await?;
                 failed += 1;
             }
         }

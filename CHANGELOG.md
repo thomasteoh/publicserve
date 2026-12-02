@@ -27,6 +27,15 @@ Fixes from the December 2026 security review. Migrations run on start-up; no con
 - The content policy sends `webrtc 'block'`. Browsers don't enforce it yet; the security page now says WebRTC is open to report code.
 - CI runs the browser sandbox probe, which now also checks popups and reports WebRTC.
 
+### Operations
+- The start-up sweep no longer deletes files the database doesn't know about. It used to, which could empty a shared or remote store if the server started on the wrong or a freshly restored database. Uploads are now recorded before their files are written, and only those are swept, at start-up and hourly for abandoned ones.
+- Background jobs each run in their own task with a time limit, never twice at once, and a panic or timeout is recorded as a failure instead of silently stopping the scheduler. `/healthz` fails if the scheduler stops. **Run now** queues the job instead of running it inside the request, so it can't overlap a scheduled run and send email twice.
+- A failing org deletion no longer stops that day's audit and version retention, and one undeliverable digest no longer stops the rest.
+- Update notifications retry with backoff for about a day (they gave up after five minutes) and undelivered ones are flagged on the platform admin page. Sent notification records are removed after 30 days. Mail server connections time out after 15 seconds.
+- People reading through a share, outside the organisation, get update emails without the report title, organisation name or publisher's note.
+- The server holds a lock on the data directory; a second server, `rotate-keys` and `store-migrate` refuse to run alongside it. Command-line tools never create or migrate a database and refuse one from another version. `backup` writes its file readable only by its owner. `audit-verify` fails on empty input.
+- `PUBLICSERVE_MASTER_KEY_PREVIOUS` is no longer read by the server, so a stale value can't stop it starting.
+
 ### Erasure
 - Erasing someone also removes their authenticator, recovery codes and sign-in provider links, records the removal in each org's audit log, and the account can't be re-enabled. The migration removes these for accounts already erased.
 

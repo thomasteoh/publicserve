@@ -65,7 +65,8 @@ async fn main() -> anyhow::Result<()> {
         Cmd::StoreMigrate { to } => store_migrate(&to).await,
         Cmd::RotateKeys => rotate_keys().await,
         Cmd::AddPlatformAdmin { email } => {
-            let db = db::open(&data_dir()).await?;
+            // Safe alongside a running server: one transaction, and SQLite serialises writers.
+            let db = db::open_existing(&data_dir(), true).await?;
             let keys = ring_from_db(&db).await?;
             publicserve::governance::recover_platform_admin(&db, &keys, &email).await?;
             println!("{email} is a platform admin. They can sign in with an email link.");
@@ -87,6 +88,8 @@ fn init_tracing(dev: bool) {
 async fn serve() -> anyhow::Result<()> {
     let cfg = Config::from_env()?;
     init_tracing(cfg.dev);
+    // Held until the process exits.
+    let _lock = db::lock_data_dir(&cfg.data_dir)?;
     let db = db::open(&cfg.data_dir).await.context("opening database")?;
     let mailer = match (&cfg.smtp_url, &cfg.mail_from) {
         (Some(url), Some(from)) => Mailer::smtp(url, from).context("bad SMTP settings")?,
@@ -172,7 +175,7 @@ async fn audit_verify(file: Option<PathBuf>) -> anyhow::Result<()> {
             }
             // Retired keys live in the database. Without it, only events signed
             // under the current master key can be checked.
-            let keys = match db::open(&data_dir()).await {
+            let keys = match db::open_existing(&data_dir(), false).await {
                 Ok(db) => ring_from_db(&db).await?,
                 Err(_) => {
                     let master = master_from_env("PUBLICSERVE_MASTER_KEY")?
@@ -191,10 +194,13 @@ async fn audit_verify(file: Option<PathBuf>) -> anyhow::Result<()> {
                 .collect::<Vec<_>>()
         }
         None => {
-            let db = db::open(&data_dir()).await?;
+            let db = db::open_existing(&data_dir(), false).await?;
             audit::verify_db(&db.r, &ring_from_db(&db).await?).await?
         }
     };
+    if reports.iter().all(|r| r.events == 0) {
+        bail!("nothing to verify: no audit events found");
+    }
     let mut broken = false;
     for r in &reports {
         match r.broken_at {
@@ -212,18 +218,23 @@ async fn audit_verify(file: Option<PathBuf>) -> anyhow::Result<()> {
 }
 
 async fn backup(path: PathBuf) -> anyhow::Result<()> {
-    let data_dir: PathBuf = std::env::var("PUBLICSERVE_DATA_DIR").unwrap_or_else(|_| "/data".into()).into();
-    let db = db::open(&data_dir).await?;
+    let db = db::open_existing(&data_dir(), false).await?;
     if path.exists() {
         bail!("{} already exists", path.display());
     }
     sqlx::query("VACUUM INTO ?").bind(path.to_string_lossy().to_string()).execute(&db.w).await?;
-    println!("wrote {}", path.display());
+    // The copy holds wrapped keys and personal data, so only its owner may read it.
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    println!("wrote {} (readable only by its owner; it holds personal data, so store it encrypted)", path.display());
     Ok(())
 }
 
 async fn store_migrate(to: &str) -> anyhow::Result<()> {
-    let data_dir: PathBuf = std::env::var("PUBLICSERVE_DATA_DIR").unwrap_or_else(|_| "/data".into()).into();
+    let data_dir = data_dir();
+    let _lock = db::lock_data_dir(&data_dir)?;
     let tmp = data_dir.join("tmp");
     let source = match std::env::var("PUBLICSERVE_STORE").ok().filter(|s| !s.is_empty()) {
         Some(url) => content::Store::from_url(&url, tmp.clone())?,
@@ -244,7 +255,8 @@ async fn rotate_keys() -> anyhow::Result<()> {
     let new_master = master_from_env("PUBLICSERVE_MASTER_KEY")?.context("set PUBLICSERVE_MASTER_KEY to the new key")?;
     let old_master = master_from_env("PUBLICSERVE_MASTER_KEY_PREVIOUS")?
         .context("set PUBLICSERVE_MASTER_KEY_PREVIOUS to the current key")?;
-    let db = db::open(&data_dir()).await?;
+    let _lock = db::lock_data_dir(&data_dir())?;
+    let db = db::open_existing(&data_dir(), true).await?;
     let (from, to, orgs) = publicserve::rotate::rotate(&db, &old_master, &new_master).await?;
     println!("rotated from key version {from} to {to} and rewrapped {orgs} organisation keys.");
     println!(

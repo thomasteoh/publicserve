@@ -30,7 +30,10 @@ pub enum Mailer {
 impl Mailer {
     pub fn smtp(url: &str, from: &str) -> anyhow::Result<Self> {
         Ok(Mailer::Smtp {
-            transport: AsyncSmtpTransport::<Tokio1Executor>::from_url(url)?.build(),
+            // A mail server that stops answering shouldn't hold a job for minutes per message.
+            transport: AsyncSmtpTransport::<Tokio1Executor>::from_url(url)?
+                .timeout(Some(std::time::Duration::from_secs(15)))
+                .build(),
             from: from.parse()?,
         })
     }

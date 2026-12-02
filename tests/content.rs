@@ -332,13 +332,36 @@ async fn new_versions_can_wait_and_be_promoted() {
 }
 
 #[tokio::test]
-async fn startup_sweeps_orphaned_content() {
+async fn startup_sweeps_only_uploads_this_database_started() {
     let t = TestApp::new().await;
-    let orphan = t.dir.path().join("content/v/01ORPHAN000000000000000000");
-    std::fs::create_dir_all(&orphan).unwrap();
-    std::fs::write(orphan.join("0"), b"junk").unwrap();
+    // An upload that started and never committed.
+    let pending = t.dir.path().join("content/v/01PENDING00000000000000000");
+    std::fs::create_dir_all(&pending).unwrap();
+    std::fs::write(pending.join("0"), b"half written").unwrap();
+    sqlx::query("INSERT INTO pending_uploads (version_id, started_at) VALUES ('01PENDING00000000000000000', 0)")
+        .execute(&t.state.db.w)
+        .await
+        .unwrap();
+    // Files this database knows nothing about: another instance's, or versions
+    // committed after the backup this database was restored from.
+    let unknown = t.dir.path().join("content/v/01UNKNOWN00000000000000000");
+    std::fs::create_dir_all(&unknown).unwrap();
+    std::fs::write(unknown.join("0"), b"someone else's").unwrap();
+
     publicserve::content::startup(&t.state).await.unwrap();
-    assert!(!orphan.exists());
+    assert!(!pending.exists());
+    assert!(unknown.exists(), "never delete what this database didn't start");
+    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pending_uploads").fetch_one(&t.state.db.r).await.unwrap();
+    assert_eq!(left, 0);
+}
+
+#[tokio::test]
+async fn published_versions_leave_no_pending_upload() {
+    let t = TestApp::new().await;
+    let mut w = world(&t).await;
+    publish_html(&t, &mut w.carol).await;
+    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pending_uploads").fetch_one(&t.state.db.r).await.unwrap();
+    assert_eq!(left, 0);
 }
 
 // --- Phase 3 ----------------------------------------------------------------
@@ -1042,4 +1065,54 @@ async fn popups_are_an_org_choice_and_hosts_must_be_real_names() {
         t.get(&mut Browser::default(), &iframe_src(&t.get(&mut w.bob, "/o/acme/s/finance/r/q3").await.text())).await;
     let csp = r.header("content-security-policy").unwrap();
     assert!(!csp.contains("https://* "), "{csp}");
+}
+
+#[tokio::test]
+async fn people_outside_the_org_get_updates_without_titles() {
+    let t = TestApp::new().await;
+    let mut w = world(&t).await;
+    publish_html(&t, &mut w.carol).await;
+    set_sharing(&t, &mut w.ada, true, "partner.test", false, false).await;
+    let csrf = t.csrf(&mut w.ada).await;
+    let r = t
+        .post(
+            &mut w.ada,
+            "/o/acme/s/finance/r/q3/grants",
+            &[("_csrf", &csrf), ("email", "dee@partner.test"), ("days", "")],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.text());
+    let _dee = t.login("dee@partner.test").await;
+    let csrf = t.csrf(&mut w.carol).await;
+    upload(
+        &t,
+        &mut w.carol,
+        "/o/acme/s/finance/r/q3/versions",
+        &[("_csrf", &csrf), ("promote", "1"), ("notify", "1"), ("message", "Draft numbers, do not forward")],
+        ("q.html", b"<p>v2"),
+    )
+    .await;
+    publicserve::jobs::run(&t.state, "notify").await.unwrap();
+    let outside = t.last_mail_to("dee@partner.test").unwrap();
+    assert!(!outside.subject.contains("Q3") && !outside.body.contains("Q3"), "{outside:?}");
+    assert!(!outside.body.contains("Acme") && !outside.body.contains("Draft numbers"), "{outside:?}");
+    assert!(outside.body.contains("/r/"));
+    let inside = t.last_mail_to("bob@acme.test").unwrap();
+    assert!(inside.subject.contains("Q3 board pack") && inside.body.contains("Draft numbers"));
+}
+
+#[tokio::test]
+async fn run_now_asks_the_scheduler_instead_of_running_in_the_request() {
+    let t = TestApp::new().await;
+    let mut root = t.login(BOOTSTRAP).await;
+    let csrf = t.csrf(&mut root).await;
+    let r = t.post(&mut root, "/admin/jobs/digest/run", &[("_csrf", &csrf)]).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    let (next, last): (i64, Option<i64>) =
+        sqlx::query_as("SELECT next_run_at, last_run_at FROM jobs WHERE name = 'digest'")
+            .fetch_one(&t.state.db.r)
+            .await
+            .unwrap();
+    assert!(next <= publicserve::db::now());
+    assert_eq!(last, None, "not run inline");
 }

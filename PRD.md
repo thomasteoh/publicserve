@@ -192,10 +192,10 @@ Upload flow, same for browser and API:
 1. Stream the body to `/data/tmp`.
 2. If it's a zip, validate: no absolute paths, no `..`, no symlinks, at most 2,000 files, path depth at most 20, total uncompressed at most 250 MB, compression ratio at most 100:1 tracked while extracting. Any failure rejects the whole upload and names the reason.
 3. Resolve the entry point: explicit `entrypoint` field, else a single `.html` at the root, else `index.html` at the root, else fail and list the candidates.
-4. Encrypt and write each file to the content store under `v/<versionId>/<n>`. The database row for the version stays in `staging`.
-5. In one transaction: insert file rows, flip the version to `committed`, optionally move the report's current pointer, write the audit event.
+4. Record the version id in `pending_uploads`, then encrypt and write each file to the content store under `v/<versionId>/<n>`.
+5. In one transaction: insert the version and file rows, remove the `pending_uploads` row, optionally move the report's current pointer, write the audit event.
 
-A crash before step 5 leaves orphaned blobs and a `staging` row. A sweep at start-up deletes both.
+A crash or dropped connection before step 5 leaves blobs and a `pending_uploads` row. The start-up sweep, and housekeeping for rows over six hours old, delete both. Nothing else in the store is ever deleted by a sweep: files the database doesn't know about may belong to another instance sharing the bucket, or to versions committed after the backup the database was restored from.
 
 The 250 MB and 2,000-file limits are constants in the code, not settings. A settings screen that can switch off zip-bomb protection is itself an attack surface.
 

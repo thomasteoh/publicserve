@@ -22,7 +22,6 @@ pub struct Config {
     /// `scheme://host[:port]`, no trailing slash. Used for Origin checks and CSP.
     pub base_origin: String,
     pub master_key: [u8; 32],
-    pub previous_master_key: Option<[u8; 32]>,
     pub bootstrap_admin_email: Option<String>,
     pub smtp_url: Option<String>,
     pub mail_from: Option<String>,
@@ -99,9 +98,6 @@ impl Config {
             &var("PUBLICSERVE_MASTER_KEY")?
                 .context("PUBLICSERVE_MASTER_KEY is required. Generate one with `publicserve gen-key`")?,
         )?;
-        let previous_master_key = var("PUBLICSERVE_MASTER_KEY_PREVIOUS")?
-            .map(|v| parse_key("PUBLICSERVE_MASTER_KEY_PREVIOUS", &v))
-            .transpose()?;
 
         let smtp_url = var("PUBLICSERVE_SMTP_URL")?;
         let mail_from = var("PUBLICSERVE_MAIL_FROM")?;
@@ -187,7 +183,6 @@ impl Config {
             base_origin: origin_of(&base_url),
             base_url,
             master_key,
-            previous_master_key,
             bootstrap_admin_email: var("PUBLICSERVE_BOOTSTRAP_ADMIN_EMAIL")?.map(|e| e.to_lowercase()),
             smtp_url,
             mail_from,

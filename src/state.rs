@@ -15,6 +15,7 @@ pub struct AppState {
     pub mailer: Mailer,
     pub limiter: Arc<Limiter>,
     pub store: Store,
+    pub jobs: Arc<crate::jobs::Runner>,
 }
 
 impl AppState {
@@ -30,7 +31,15 @@ impl AppState {
             Some(url) => Store::from_url(url, tmp)?,
             None => Store::local(cfg.data_dir.join("content"), tmp)?,
         };
-        Ok(AppState { keys: Arc::new(keys), cfg: Arc::new(cfg), db, mailer, limiter: Arc::default(), store })
+        Ok(AppState {
+            keys: Arc::new(keys),
+            cfg: Arc::new(cfg),
+            db,
+            mailer,
+            limiter: Arc::default(),
+            store,
+            jobs: Arc::default(),
+        })
     }
 }
 

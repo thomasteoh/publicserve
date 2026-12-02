@@ -74,6 +74,13 @@ pub async fn publish(state: &AppState, actor: &Actor, target: Target<'_>, upload
     let dek = state.org_dek(target.org_id).await?;
 
     let version_id = new_id();
+    // Recorded before any file is written, so a crash or a dropped request
+    // leaves something the sweep can find (see content::sweep_pending).
+    sqlx::query("INSERT INTO pending_uploads (version_id, started_at) VALUES (?, ?)")
+        .bind(&version_id)
+        .bind(now())
+        .execute(&state.db.w)
+        .await?;
     let result = async {
         for (n, f) in prepared.files.iter().enumerate() {
             state.store.put_file(&dek, &crate::content::Store::version_key(&version_id, n), &f.src).await?;
@@ -83,6 +90,7 @@ pub async fn publish(state: &AppState, actor: &Actor, target: Target<'_>, upload
     .await;
     if result.is_err() {
         state.store.delete_version(&version_id).await;
+        sqlx::query("DELETE FROM pending_uploads WHERE version_id = ?").bind(&version_id).execute(&state.db.w).await?;
     }
     result
 }
@@ -99,6 +107,7 @@ async fn commit(
     let t = now();
     let total_bytes: u64 = prepared.files.iter().map(|f| f.size).sum();
     let mut tx = state.db.w.begin().await?;
+    sqlx::query("DELETE FROM pending_uploads WHERE version_id = ?").bind(version_id).execute(&mut *tx).await?;
 
     let existing: Option<(String, Option<String>, Option<i64>)> =
         // An old slug kept as an alias publishes to the renamed report, so CI keeps working.

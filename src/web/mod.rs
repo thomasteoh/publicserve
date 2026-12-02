@@ -90,6 +90,12 @@ async fn request_id(req: Request, next: Next) -> Response {
 }
 
 async fn healthz(State(state): State<AppState>) -> Response {
+    // The scheduler looks for work at least once a minute. If it hasn't for five,
+    // something is wedged and a restart is the fix.
+    if state.jobs.stalled_for().is_some_and(|s| s > 300) {
+        tracing::error!("health check failed: the job scheduler has stopped");
+        return (StatusCode::SERVICE_UNAVAILABLE, "job scheduler stopped").into_response();
+    }
     match sqlx::query_scalar::<_, i64>("SELECT 1").fetch_one(&state.db.r).await {
         Ok(_) => (StatusCode::OK, "ok").into_response(),
         Err(e) => {

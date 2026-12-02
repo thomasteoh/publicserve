@@ -296,8 +296,8 @@ async fn read_chunk(f: &mut tokio::fs::File) -> io::Result<Vec<u8>> {
     Ok(buf)
 }
 
-/// Empties the temp dir and removes content left by uploads that never
-/// committed. Runs before the server accepts requests.
+/// Empties the temp dir and removes files left by uploads that never
+/// committed. Runs before the server accepts requests, when nothing is uploading.
 pub async fn startup(state: &AppState) -> anyhow::Result<()> {
     crate::sources::recover(state).await?;
     let store = &state.store;
@@ -305,20 +305,28 @@ pub async fn startup(state: &AppState) -> anyhow::Result<()> {
         tokio::fs::remove_dir_all(&store.tmp).await?;
     }
     tokio::fs::create_dir_all(&store.tmp).await?;
-    let mut removed = 0;
-    for id in store.version_ids().await? {
-        let known: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM versions WHERE id = ?)")
-            .bind(&id)
-            .fetch_one(&state.db.r)
-            .await?;
-        if !known && store.delete_version(&id).await > 0 {
-            removed += 1;
-        }
-    }
+    let removed = sweep_pending(state, i64::MAX).await?;
     if removed > 0 {
-        tracing::warn!(removed, "removed content from uploads that never committed");
+        tracing::warn!(removed, "removed files from uploads that never committed");
     }
     Ok(())
+}
+
+/// Deletes the files of uploads recorded in `pending_uploads` that started more
+/// than `older_than_secs` ago. Only uploads this database started are touched:
+/// a store shared with another instance, or holding files a restored backup
+/// doesn't know about, is left alone.
+pub async fn sweep_pending(state: &AppState, older_than_secs: i64) -> anyhow::Result<usize> {
+    let cutoff = if older_than_secs == i64::MAX { i64::MAX } else { crate::db::now() - older_than_secs };
+    let ids: Vec<String> = sqlx::query_scalar("SELECT version_id FROM pending_uploads WHERE started_at < ?")
+        .bind(cutoff)
+        .fetch_all(&state.db.r)
+        .await?;
+    for id in &ids {
+        state.store.delete_version(id).await;
+        sqlx::query("DELETE FROM pending_uploads WHERE version_id = ?").bind(id).execute(&state.db.w).await?;
+    }
+    Ok(ids.len())
 }
 
 #[cfg(test)]

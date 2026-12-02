@@ -70,7 +70,6 @@ pub fn test_config(dir: &std::path::Path) -> Config {
         base_origin: publicserve::config::origin_of(&base_url),
         base_url,
         master_key: [42u8; 32],
-        previous_master_key: None,
         bootstrap_admin_email: Some(BOOTSTRAP.into()),
         smtp_url: None,
         mail_from: None,

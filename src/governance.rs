@@ -85,7 +85,7 @@ pub async fn digest(state: &AppState) -> anyhow::Result<String> {
     .fetch_all(&state.db.r)
     .await?;
     let since = now_ms() - 86_400_000;
-    let mut sent = 0;
+    let (mut sent, mut failed) = (0, 0);
     for (org_id, name) in orgs {
         let counts: Vec<(String, i64)> = sqlx::query_as(
             "SELECT action, COUNT(*) FROM audit_events WHERE chain = ? AND ts_ms >= ? GROUP BY action ORDER BY COUNT(*) DESC",
@@ -120,17 +120,24 @@ pub async fn digest(state: &AppState) -> anyhow::Result<String> {
              Org admins can turn these emails off in the organisation's settings.\n",
             hex::encode(&mac[..16])
         ));
+        // One bad address or a mail server hiccup shouldn't cost every other org its digest.
         for to in admins {
-            state
-                .mailer
-                .send(crate::mail::Outgoing {
-                    to,
-                    subject: format!("PublicServe daily record for {name}"),
-                    body: body.clone(),
-                })
-                .await?;
-            sent += 1;
+            let msg = crate::mail::Outgoing {
+                to: to.clone(),
+                subject: format!("PublicServe daily record for {name}"),
+                body: body.clone(),
+            };
+            match state.mailer.send(msg).await {
+                Ok(()) => sent += 1,
+                Err(e) => {
+                    tracing::warn!(org = %org_id, to = %to, error = %e, "digest not sent");
+                    failed += 1;
+                }
+            }
         }
+    }
+    if failed > 0 {
+        anyhow::bail!("sent {sent} digests, {failed} failed");
     }
     Ok(format!("sent {sent} digests"))
 }
@@ -239,11 +246,27 @@ pub async fn delete_due_orgs(state: &AppState) -> anyhow::Result<u64> {
 }
 
 /// The `retention` job: audit retention, version retention and org deletion.
+/// Runs each part even if an earlier one fails, so a stuck org deletion doesn't
+/// also stop audit retention and version retention.
 pub async fn retention_job(state: &AppState) -> anyhow::Result<String> {
-    let orgs = delete_due_orgs(state).await?;
-    let events = purge_audit(state).await?;
-    let versions = retain_versions(state).await?;
-    Ok(format!("deleted {orgs} orgs, {events} audit events past retention, withdrew {versions} versions"))
+    let mut done = Vec::new();
+    let mut errors = Vec::new();
+    match delete_due_orgs(state).await {
+        Ok(n) => done.push(format!("deleted {n} orgs")),
+        Err(e) => errors.push(format!("org deletion: {e}")),
+    }
+    match purge_audit(state).await {
+        Ok(n) => done.push(format!("{n} audit events past retention")),
+        Err(e) => errors.push(format!("audit retention: {e}")),
+    }
+    match retain_versions(state).await {
+        Ok(n) => done.push(format!("withdrew {n} versions")),
+        Err(e) => errors.push(format!("version retention: {e}")),
+    }
+    if !errors.is_empty() {
+        anyhow::bail!("{}; {}", errors.join("; "), done.join(", "));
+    }
+    Ok(done.join(", "))
 }
 
 // --- Personal data -------------------------------------------------------------

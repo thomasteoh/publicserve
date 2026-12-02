@@ -102,7 +102,8 @@ caddy reverse-proxy --from example-reports.net --to publicserve:8080</pre>
 <p>Back up three things: the database, the report files, and the master key. The database lives on the volume, and so do the report files unless you've moved them to S3 or Azure, in which case use that service's own versioning or backup. The key must not live on the volume.</p>
 <pre>docker compose exec publicserve publicserve backup /data/backup-$(date +%F).db
 <span class="c"># then copy /data/backup-*.db and /data/content/ off the host</span></pre>
-<p><code>backup</code> takes a consistent snapshot with <code>VACUUM INTO</code> while the server keeps running. Report files are encrypted, so a backup is only as sensitive as wherever the master key is. Without the key, nobody can decrypt the backup, including you.</p>
+<p><code>backup</code> takes a consistent snapshot with <code>VACUUM INTO</code> while the server keeps running, and makes the file readable only by its owner. The snapshot isn't encrypted: it holds names, email addresses and the audit log, so store it encrypted. Report files are encrypted, so they're only as sensitive as wherever the master key is.</p>
+<p>Restoring a database into a fresh container is safe. PublicServe only ever sweeps away uploads its own database recorded as unfinished, so files in the store that the restored database doesn't know about are left alone.</p>
 
 <h2>Upgrades</h2>
 <ol>
@@ -140,7 +141,7 @@ PUBLICSERVE_OIDC_GOOGLE_CLIENT_SECRET_FILE=/run/secrets/google_secret</pre>
 <p>Rotate the master key if it may have been exposed, or on whatever schedule your policy sets.</p>
 <ol>
   <li>Generate a new key with <code>publicserve gen-key</code> and back it up.</li>
-  <li>Stop PublicServe and back up the database.</li>
+  <li>Stop PublicServe and back up the database. <code>rotate-keys</code> refuses to run while the server holds the data directory.</li>
   <li>Run <code>publicserve rotate-keys</code> with <code>PUBLICSERVE_MASTER_KEY</code> set to the new key and <code>PUBLICSERVE_MASTER_KEY_PREVIOUS</code> set to the current one.</li>
   <li>Start PublicServe with the new key. The previous key isn't needed any more.</li>
 </ol>
@@ -148,9 +149,12 @@ PUBLICSERVE_OIDC_GOOGLE_CLIENT_SECRET_FILE=/run/secrets/google_secret</pre>
 
 <h2>Health, logs and jobs</h2>
 <ul>
-  <li><code>GET /healthz</code> returns 200 when the database answers. The image's <code>HEALTHCHECK</code> runs <code>publicserve healthcheck</code>.</li>
+  <li><code>GET /healthz</code> returns 200 when the database answers and the job scheduler has looked for work in the last five minutes. The image's <code>HEALTHCHECK</code> runs <code>publicserve healthcheck</code>.</li>
+  <li>The server holds a lock file, <code>publicserve.lock</code>, in the data directory. A second server on the same directory refuses to start, as do <code>rotate-keys</code> and <code>store-migrate</code> while a server runs. The lock needs a local filesystem; don't share the data directory over NFS.</li>
+  <li>Command-line tools (<code>backup</code>, <code>audit-verify</code>, <code>rotate-keys</code>, <code>add-platform-admin</code>) never create or upgrade a database. A wrong <code>PUBLICSERVE_DATA_DIR</code> is an error, and a database from another version is refused until the matching server has started on it.</li>
   <li>Logs are JSON lines on stdout. Every response carries an <code>x-request-id</code> header, and error pages show the same id, so a user's screenshot leads you straight to the log line.</li>
-  <li>Background jobs run on their own: housekeeping hourly; email notifications and source syncs every minute; audit verification, retention and the daily digest once a day. The platform admin page shows each job's last result, and a failed verification puts a warning at the top.</li>
+  <li>Background jobs run on their own: housekeeping hourly; email notifications and source syncs every minute; audit verification, retention and the daily digest once a day. Each runs in its own task with a time limit, so a slow mail server doesn't hold up the others, and never twice at once. <strong>Run now</strong> on the platform admin page queues a job for the scheduler. The page shows each job's last result, and a failed verification puts a warning at the top.</li>
+  <li>Update notifications that fail are retried with growing gaps for about a day. Any still undelivered after that show as a warning on the platform admin page.</li>
 </ul>
 
 <h2>Verifying the audit log</h2>

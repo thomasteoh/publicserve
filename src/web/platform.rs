@@ -55,6 +55,12 @@ async fn index(State(state): State<AppState>, user: CurrentUser) -> AppResult<Ma
             .await?;
     let jobs = crate::jobs::status(&state.db.r).await?;
     let audit_broken = crate::jobs::audit_broken(&state.db.r).await?;
+    let undelivered: i64 = sqlx::query_scalar(concat!(
+        "SELECT COUNT(*) FROM mail_queue WHERE sent_at IS NULL AND attempts >= ",
+        crate::web::notify::max_attempts!()
+    ))
+    .fetch_one(&state.db.r)
+    .await?;
 
     Ok(ui::page(
         "Platform admin",
@@ -128,6 +134,12 @@ async fn index(State(state): State<AppState>, user: CurrentUser) -> AppResult<Ma
                 }
             }
             h2 { "Background jobs" }
+            @if undelivered > 0 {
+                div.notice.warn {
+                    (undelivered) " update notification(s) couldn't be delivered after a day of retries. "
+                    "Check the mail server settings; the notify job's last error says what went wrong."
+                }
+            }
             table {
                 tr { th { "Job" } th { "Last run" } th { "Result" } th { "Next run" } th { "" } }
                 @for j in &jobs {
@@ -141,7 +153,7 @@ async fn index(State(state): State<AppState>, user: CurrentUser) -> AppResult<Ma
                                 None => span.badge { "not run" },
                             }
                         }
-                        td { (ui::fmt_time(j.next_run_at)) }
+                        td { @if state.jobs.is_running(&j.name) { span.badge { "running" } } @else { (ui::fmt_time(j.next_run_at)) } }
                         td.actions {
                             form method="post" action={ "/admin/jobs/" (j.name) "/run" } {
                                 (ui::csrf(&user))
@@ -299,7 +311,7 @@ async fn run_job(
     )
     .await?;
     tx.commit().await?;
-    crate::jobs::run(&state, &name).await?;
+    crate::jobs::request(&state, &name).await?;
     Ok(Redirect::to("/admin").into_response())
 }
 

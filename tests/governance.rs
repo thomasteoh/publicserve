@@ -358,3 +358,27 @@ async fn managers_see_who_can_read_a_report() {
         "readers don't see it"
     );
 }
+
+#[tokio::test]
+async fn command_line_tools_never_create_or_migrate_a_database() {
+    let empty = tempfile::tempdir().unwrap();
+    let err = publicserve::db::open_existing(empty.path(), false).await.err().unwrap().to_string();
+    assert!(err.contains("no database"), "{err}");
+    assert!(!empty.path().join("publicserve.db").exists());
+
+    let t = TestApp::new().await;
+    let db = publicserve::db::open_existing(t.dir.path(), false).await.unwrap();
+    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users").fetch_one(&db.r).await.unwrap();
+    assert_eq!(n, 0);
+    assert!(sqlx::query("DELETE FROM users").execute(&db.w).await.is_err(), "read-only means read-only");
+}
+
+#[tokio::test]
+async fn only_one_process_holds_the_data_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let held = publicserve::db::lock_data_dir(dir.path()).unwrap();
+    let err = publicserve::db::lock_data_dir(dir.path()).err().unwrap().to_string();
+    assert!(err.contains("Stop the server first"), "{err}");
+    drop(held);
+    assert!(publicserve::db::lock_data_dir(dir.path()).is_ok());
+}
