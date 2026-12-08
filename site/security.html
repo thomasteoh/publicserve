@@ -77,7 +77,7 @@
     <p>These are constants in the code, not settings. A settings screen that can switch off zip-bomb protection is itself an attack surface. A version becomes visible in one database transaction, so a failed upload never leaves a half-published report.</p>
 
     <h2>Content is encrypted per organisation</h2>
-    <p>Each organisation gets its own random 256-bit data key, stored wrapped under a key derived from the instance's master key. Report files are encrypted with AES-256-GCM in 64 KiB chunks. Each file's storage location is bound in as associated data, so swapping two files on disk makes both fail to decrypt, and so does truncating one.</p>
+    <p>Each organisation gets its own random 256-bit data key, stored wrapped under a key derived from the instance's master key. Report files are encrypted with AES-256-GCM in 64 KiB chunks, each file under its own key derived from the organisation's key and a random salt, so nonces can't collide however many files an organisation publishes. Each file's storage location is bound in as associated data, so swapping two files on disk makes both fail to decrypt, and so does truncating one.</p>
     <p>Whoever operates the disk, S3 bucket or Azure container underneath sees only ciphertext. Cloud credentials come from the environment or the platform's instance identity and are never stored in the database. Backups hold ciphertext too, so they're only as sensitive as wherever the master key is kept.</p>
 
     <h2>A separate domain for report content</h2>

@@ -66,6 +66,10 @@ After upgrading:
 - `rotate-keys --revoke-old`, for a key that may have been exposed, stops every API token and share link made under earlier keys.
 - Docs no longer say org admins can verify exports offline; that needs the master key.
 
+### File encryption
+- New files use format `PSE2`: each file has its own key, derived from the organisation's key with a random salt and the file's storage key. The old format used random 56-bit nonce prefixes under one long-lived key per organisation, which risked a nonce collision (and so forged content) once an organisation had several thousand files. Existing files stay in the old format and keep working.
+- Serving a file takes one request to the store instead of three (no separate size lookup or header fetch), and a recorded size that doesn't match the stored file is an error.
+
 ### Performance and smaller fixes
 - Unwrapped organisation keys are cached, so serving each file of a multi-file report no longer unwraps the key again. Provider sign-ins reuse one HTTP client.
 - Audit retention deletes in batches of 5,000, each behind its own checkpoint, so a first purge doesn't hold the database for minutes. Verification streams each chain, and the audit export streams too, instead of holding whole chains in memory.

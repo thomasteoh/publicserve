@@ -3,7 +3,7 @@
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
-use anyhow::{anyhow, bail};
+use anyhow::{Context, anyhow, bail};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use hkdf::Hkdf;
@@ -297,20 +297,58 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 
 // --- Chunked file encryption -------------------------------------------------
 //
-// Layout: MAGIC (4) | nonce prefix (7) | chunks. Each chunk is up to CHUNK bytes
-// of plaintext sealed with AES-256-GCM, so CHUNK + 16 bytes on disk. The nonce is
-// prefix || counter (u32 BE) || last flag (0 or 1). The AAD is the storage key,
-// which binds the ciphertext to where it's stored.
+// Each chunk is up to CHUNK bytes of plaintext sealed with AES-256-GCM, so
+// CHUNK + 16 bytes on disk. The nonce ends with the chunk counter (u32 BE) and a
+// last-chunk flag, which stops chunks being reordered, dropped or appended. The
+// AAD is the storage key, which binds the ciphertext to where it's stored.
+//
+// PSE2 (written now): MAGIC2 (4) | salt (32) | chunks. Each file has its own
+// key, HKDF-SHA256 of the org data key with the salt and the storage key, so
+// nonces never repeat under one key however many files an org publishes. The
+// nonce is seven zero bytes, the counter and the flag.
+//
+// PSE1 (read only): MAGIC1 (4) | random nonce prefix (7) | chunks, every file
+// under the org data key itself. Random 56-bit prefixes under one long-lived
+// key collide too soon for busy orgs, which is why PSE2 replaced it.
 
-pub const MAGIC: &[u8; 4] = b"PSE1";
+pub const MAGIC1: &[u8; 4] = b"PSE1";
+pub const MAGIC2: &[u8; 4] = b"PSE2";
 pub const CHUNK: usize = 64 * 1024;
 pub const SEALED_CHUNK: usize = CHUNK + 16;
-pub const HEADER: usize = 4 + 7;
+const HEADER1: usize = 4 + 7;
+const HEADER2: usize = 4 + 32;
+/// The longest header any format has. Reading this many bytes is always enough
+/// to tell the format and parse its header.
+pub const MAX_HEADER: usize = HEADER2;
+
+/// Header length for a file starting with `magic`, if it's one of ours.
+pub fn header_len(magic: &[u8]) -> Option<usize> {
+    match magic.get(..4)? {
+        m if m == MAGIC2 => Some(HEADER2),
+        m if m == MAGIC1 => Some(HEADER1),
+        _ => None,
+    }
+}
+
+/// Size on disk of a file of `plain` bytes, header included, in the current format.
+pub fn sealed_size(plain: u64) -> u64 {
+    let chunks = plain.div_ceil(CHUNK as u64).max(1);
+    HEADER2 as u64 + plain + 16 * chunks
+}
 
 pub struct FileCipher {
     cipher: Aes256Gcm,
     prefix: [u8; 7],
     aad: Vec<u8>,
+    header: usize,
+}
+
+fn file_key(dek: &[u8; 32], salt: &[u8], storage_key: &str) -> [u8; 32] {
+    let hk = Hkdf::<Sha256>::new(Some(salt), dek);
+    let mut out = [0u8; 32];
+    hk.expand(format!("publicserve/file/v2|{storage_key}").as_bytes(), &mut out)
+        .expect("32 bytes is a valid HKDF length");
+    out
 }
 
 impl FileCipher {
@@ -322,25 +360,42 @@ impl FileCipher {
         n
     }
 
+    /// The header length of the file this cipher reads or writes.
+    pub fn header_len(&self) -> usize {
+        self.header
+    }
+
     pub fn for_writing(dek: &[u8; 32], storage_key: &str) -> (Self, Vec<u8>) {
-        let prefix = random_bytes::<7>();
-        let header = [MAGIC.as_slice(), &prefix].concat();
+        let salt = random_bytes::<32>();
+        let header = [MAGIC2.as_slice(), &salt].concat();
         let fc = FileCipher {
-            cipher: Aes256Gcm::new_from_slice(dek).expect("32-byte key"),
-            prefix,
+            cipher: Aes256Gcm::new_from_slice(&file_key(dek, &salt, storage_key)).expect("32-byte key"),
+            prefix: [0u8; 7],
             aad: storage_key.as_bytes().to_vec(),
+            header: HEADER2,
         };
         (fc, header)
     }
 
+    /// A cipher for a stored file, given at least its header (extra bytes are ignored).
     pub fn for_reading(dek: &[u8; 32], storage_key: &str, header: &[u8]) -> anyhow::Result<Self> {
-        if header.len() != HEADER || &header[..4] != MAGIC {
-            bail!("not a PublicServe encrypted file");
-        }
-        Ok(FileCipher {
-            cipher: Aes256Gcm::new_from_slice(dek).expect("32-byte key"),
-            prefix: header[4..].try_into().expect("7 bytes"),
-            aad: storage_key.as_bytes().to_vec(),
+        let len = header_len(header).context("not a PublicServe encrypted file")?;
+        let header = header.get(..len).context("encrypted file header is truncated")?;
+        let aad = storage_key.as_bytes().to_vec();
+        Ok(if len == HEADER2 {
+            FileCipher {
+                cipher: Aes256Gcm::new_from_slice(&file_key(dek, &header[4..], storage_key)).expect("32-byte key"),
+                prefix: [0u8; 7],
+                aad,
+                header: HEADER2,
+            }
+        } else {
+            FileCipher {
+                cipher: Aes256Gcm::new_from_slice(dek).expect("32-byte key"),
+                prefix: header[4..].try_into().expect("7 bytes"),
+                aad,
+                header: HEADER1,
+            }
         })
     }
 
@@ -369,11 +424,11 @@ pub fn encrypt_all(dek: &[u8; 32], storage_key: &str, data: &[u8]) -> Vec<u8> {
 }
 
 pub fn decrypt_all(dek: &[u8; 32], storage_key: &str, data: &[u8]) -> anyhow::Result<Vec<u8>> {
-    if data.len() < HEADER + 16 {
+    let fc = FileCipher::for_reading(dek, storage_key, data)?;
+    if data.len() < fc.header_len() + 16 {
         bail!("encrypted file is truncated");
     }
-    let fc = FileCipher::for_reading(dek, storage_key, &data[..HEADER])?;
-    let body = &data[HEADER..];
+    let body = &data[fc.header_len()..];
     let chunks: Vec<&[u8]> = body.chunks(SEALED_CHUNK).collect();
     let n = chunks.len();
     let mut out = Vec::with_capacity(body.len());
@@ -384,7 +439,7 @@ pub fn decrypt_all(dek: &[u8; 32], storage_key: &str, data: &[u8]) -> anyhow::Re
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -406,13 +461,51 @@ mod tests {
         }
     }
 
+    /// A file in the old PSE1 format, as earlier releases wrote it.
+    pub(crate) fn encrypt_pse1(dek: &[u8; 32], storage_key: &str, data: &[u8]) -> Vec<u8> {
+        let prefix = random_bytes::<7>();
+        let fc = FileCipher {
+            cipher: Aes256Gcm::new_from_slice(dek).unwrap(),
+            prefix,
+            aad: storage_key.as_bytes().to_vec(),
+            header: HEADER1,
+        };
+        let mut out = [MAGIC1.as_slice(), &prefix].concat();
+        let chunks: Vec<&[u8]> = if data.is_empty() { vec![&[][..]] } else { data.chunks(CHUNK).collect() };
+        let n = chunks.len();
+        for (i, c) in chunks.into_iter().enumerate() {
+            out.extend(fc.seal(i as u32, i + 1 == n, c));
+        }
+        out
+    }
+
+    #[test]
+    fn new_files_get_their_own_keys_and_old_files_still_read() {
+        let dek = [1u8; 32];
+        let data = vec![7u8; CHUNK + 3];
+        let a = encrypt_all(&dek, "v/x/0", &data);
+        let b = encrypt_all(&dek, "v/x/0", &data);
+        assert_eq!(&a[..4], b"PSE2");
+        assert_eq!(a.len() as u64, sealed_size(data.len() as u64));
+        assert_ne!(a[HEADER2..], b[HEADER2..], "same key, same plaintext, different file keys");
+        // A PSE2 header with a different salt can't open another file's chunks.
+        let mut spliced = b[..HEADER2].to_vec();
+        spliced.extend_from_slice(&a[HEADER2..]);
+        assert!(decrypt_all(&dek, "v/x/0", &spliced).is_err());
+        for len in [0, 5, CHUNK, 2 * CHUNK + 1] {
+            let old: Vec<u8> = (0..len).map(|i| (i % 7) as u8).collect();
+            let ct = encrypt_pse1(&dek, "v/y/0", &old);
+            assert_eq!(decrypt_all(&dek, "v/y/0", &ct).unwrap(), old, "PSE1 len {len}");
+        }
+    }
+
     #[test]
     fn file_encryption_detects_swap_and_truncation() {
         let dek = [1u8; 32];
         let data = vec![9u8; 2 * CHUNK + 5];
         let ct = encrypt_all(&dek, "v/x/0", &data);
         assert!(decrypt_all(&dek, "v/x/1", &ct).is_err(), "moved file must fail");
-        let truncated = &ct[..HEADER + SEALED_CHUNK];
+        let truncated = &ct[..HEADER2 + SEALED_CHUNK];
         assert!(decrypt_all(&dek, "v/x/0", truncated).is_err(), "dropping the last chunk must fail");
     }
 

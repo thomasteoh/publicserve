@@ -197,8 +197,8 @@ async fn serve_path(
     }
     let range = range.map(|r| r.expect("unsatisfiable handled above"));
     let body = match range {
-        Some((a, b)) => Body::from_stream(state.store.open_range(&dek, &storage_key, a, b).await?),
-        None => Body::from_stream(state.store.open(&dek, &storage_key).await?),
+        Some((a, b)) => Body::from_stream(state.store.open_range(&dek, &storage_key, size, a, b).await?),
+        None => Body::from_stream(state.store.open(&dek, &storage_key, size).await?),
     };
 
     // HEAD returns headers only, so it neither counts nor gets recorded.

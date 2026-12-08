@@ -131,7 +131,7 @@ async fn content_is_encrypted_on_disk() {
     let key: String =
         sqlx::query_scalar("SELECT storage_key FROM version_files").fetch_one(&t.state.db.r).await.unwrap();
     let raw = std::fs::read(t.dir.path().join("content").join(&key)).unwrap();
-    assert!(raw.starts_with(b"PSE1"));
+    assert!(raw.starts_with(b"PSE2"));
     assert!(!String::from_utf8_lossy(&raw).contains("Secret numbers"));
 }
 

@@ -23,7 +23,7 @@ use object_store::prefix::PrefixStore;
 use object_store::{GetOptions, GetRange, ObjectStore, ObjectStoreExt, WriteMultipart};
 use tokio::io::AsyncReadExt;
 
-use crate::crypto::{CHUNK, FileCipher, HEADER, SEALED_CHUNK};
+use crate::crypto::{CHUNK, FileCipher, MAX_HEADER, SEALED_CHUNK};
 use crate::state::AppState;
 
 #[derive(Clone)]
@@ -135,16 +135,6 @@ impl Store {
         }
     }
 
-    /// Size of the encrypted body and a cipher for reading it.
-    async fn open_cipher(&self, dek: &[u8; 32], key: &str, path: &ObjPath) -> anyhow::Result<(FileCipher, usize)> {
-        let size = self.objects.head(path).await.with_context(|| format!("looking up {key}"))?.size as usize;
-        if size < HEADER + 16 {
-            bail!("{key} is truncated");
-        }
-        let header = self.objects.get_range(path, 0..HEADER as u64).await?;
-        Ok((FileCipher::for_reading(dek, key, &header)?, size - HEADER))
-    }
-
     async fn body_stream(
         &self,
         path: &ObjPath,
@@ -154,36 +144,66 @@ impl Store {
         Ok(self.objects.get_opts(path, opts).await?.into_stream())
     }
 
-    /// Streams the decrypted plaintext of `key`.
+    /// Streams the decrypted plaintext of `key`, a file of `plain` bytes, in one
+    /// request: the header comes off the front of the same stream.
     pub async fn open(
         &self,
         dek: &[u8; 32],
         key: &str,
+        plain: u64,
     ) -> anyhow::Result<impl Stream<Item = io::Result<Bytes>> + Send + 'static> {
         let path = self.path(key)?;
-        let (fc, body) = self.open_cipher(dek, key, &path).await?;
+        let got = self.objects.get(&path).await.with_context(|| format!("reading {key}"))?;
+        let total = got.meta.size;
+        let mut stream = got.into_stream();
+        let mut head = BytesMut::new();
+        let header_len = loop {
+            if head.len() >= 4 {
+                let len = crate::crypto::header_len(&head).with_context(|| format!("{key} isn't ours"))?;
+                if head.len() >= len {
+                    break len;
+                }
+            }
+            match stream.next().await {
+                Some(chunk) => head.extend_from_slice(&chunk?),
+                None => bail!("{key} is truncated"),
+            }
+        };
+        let fc = FileCipher::for_reading(dek, key, &head)?;
+        let body = body_len(plain);
+        if total != (header_len + body) as u64 {
+            bail!("{key} is {total} bytes, expected {}", header_len + body);
+        }
+        let rest = head.split_off(header_len).freeze();
+        let inner = futures_util::stream::once(async move { Ok(rest) }).chain(stream).boxed();
         let chunks = body.div_ceil(SEALED_CHUNK);
-        let inner = self.body_stream(&path, HEADER as u64..(HEADER + body) as u64).await?;
         Ok(decrypt_chunks(inner, fc, body, 0, chunks - 1, 0, None))
     }
 
-    /// Streams plaintext bytes `start..=end`, fetching and decrypting only the chunks they fall in.
+    /// Streams plaintext bytes `start..=end` of `key`, a file of `plain` bytes,
+    /// fetching only the header and the chunks the range falls in.
     pub async fn open_range(
         &self,
         dek: &[u8; 32],
         key: &str,
+        plain: u64,
         start: u64,
         end: u64,
     ) -> anyhow::Result<impl Stream<Item = io::Result<Bytes>> + Send + 'static> {
         let path = self.path(key)?;
-        let (fc, body) = self.open_cipher(dek, key, &path).await?;
+        let body = body_len(plain);
+        // Never past the end of a file in either format: the shortest header is 11 bytes.
+        let peek = (MAX_HEADER).min(11 + body) as u64;
+        let head = self.objects.get_range(&path, 0..peek).await.with_context(|| format!("reading {key}"))?;
+        let fc = FileCipher::for_reading(dek, key, &head)?;
+        let header = fc.header_len();
         let chunks = body.div_ceil(SEALED_CHUNK);
         let (first, last) = ((start as usize) / CHUNK, (end as usize) / CHUNK);
         if end < start || last >= chunks {
             bail!("range past the end of {key}");
         }
-        let from = HEADER + first * SEALED_CHUNK;
-        let to = HEADER + ((last + 1) * SEALED_CHUNK).min(body);
+        let from = header + first * SEALED_CHUNK;
+        let to = header + ((last + 1) * SEALED_CHUNK).min(body);
         let inner = self.body_stream(&path, from as u64..to as u64).await?;
         Ok(decrypt_chunks(inner, fc, body, first, last, start as usize % CHUNK, Some(end as usize % CHUNK + 1)))
     }
@@ -298,6 +318,13 @@ async fn read_chunk(f: &mut tokio::fs::File) -> io::Result<Vec<u8>> {
     Ok(buf)
 }
 
+/// Bytes of sealed chunks for a file of `plain` bytes: every chunk carries a
+/// 16-byte tag, and an empty file is still one (empty) chunk.
+fn body_len(plain: u64) -> usize {
+    let chunks = plain.div_ceil(CHUNK as u64).max(1);
+    (plain + 16 * chunks) as usize
+}
+
 /// Empties the temp dir and removes files left by uploads that never
 /// committed. Runs before the server accepts requests, when nothing is uploading.
 pub async fn startup(state: &AppState) -> anyhow::Result<()> {
@@ -351,8 +378,33 @@ mod tests {
             store.put_file(&dek, &key, &src).await.unwrap();
             let on_disk = tokio::fs::read(dir.path().join("content").join(&key)).await.unwrap();
             assert_eq!(crate::crypto::decrypt_all(&dek, &key, &on_disk).unwrap(), data);
-            let got: Vec<Bytes> = store.open(&dek, &key).await.unwrap().try_collect().await.unwrap();
+            assert_eq!(on_disk.len() as u64, crate::crypto::sealed_size(len as u64));
+            let got: Vec<Bytes> = store.open(&dek, &key, len as u64).await.unwrap().try_collect().await.unwrap();
             assert_eq!(got.concat(), data, "len {len}");
+        }
+        // A file with the wrong recorded size is an error, not garbage.
+        assert!(store.open(&dek, "v/V10/0", 11).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn old_format_files_still_serve_whole_and_in_ranges() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::local(dir.path().join("content"), dir.path().join("tmp")).unwrap();
+        let dek = [5u8; 32];
+        for len in [0usize, 3, CHUNK * 2 + 9] {
+            let data: Vec<u8> = (0..len).map(|i| (i % 241) as u8).collect();
+            let key = format!("v/OLD{len}/0");
+            let path = dir.path().join("content").join(&key);
+            tokio::fs::create_dir_all(path.parent().unwrap()).await.unwrap();
+            tokio::fs::write(&path, crate::crypto::tests::encrypt_pse1(&dek, &key, &data)).await.unwrap();
+            let got: Vec<Bytes> = store.open(&dek, &key, len as u64).await.unwrap().try_collect().await.unwrap();
+            assert_eq!(got.concat(), data, "len {len}");
+            if len > 10 {
+                let (a, b) = (CHUNK as u64 - 2, len as u64 - 1);
+                let got: Vec<Bytes> =
+                    store.open_range(&dek, &key, len as u64, a, b).await.unwrap().try_collect().await.unwrap();
+                assert_eq!(got.concat(), &data[a as usize..], "range len {len}");
+            }
         }
     }
 
@@ -370,7 +422,7 @@ mod tests {
         for (a, b) in
             [(0, 0), (0, 99), (10, CHUNK as u64 + 5), (CHUNK as u64, CHUNK as u64 * 2 - 1), (n - 50, n - 1), (5, n - 1)]
         {
-            let got: Vec<Bytes> = store.open_range(&dek, "v/R/0", a, b).await.unwrap().try_collect().await.unwrap();
+            let got: Vec<Bytes> = store.open_range(&dek, "v/R/0", n, a, b).await.unwrap().try_collect().await.unwrap();
             assert_eq!(got.concat(), &data[a as usize..=b as usize], "{a}-{b}");
         }
     }

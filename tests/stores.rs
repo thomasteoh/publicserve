@@ -94,10 +94,10 @@ async fn exercise_store(url: &str) {
     let key = Store::version_key(&version, 0);
 
     store.put_file(&dek, &key, &src).await.unwrap();
-    let all: Vec<bytes::Bytes> = store.open(&dek, &key).await.unwrap().try_collect().await.unwrap();
+    let all: Vec<bytes::Bytes> = store.open(&dek, &key, data.len() as u64).await.unwrap().try_collect().await.unwrap();
     assert_eq!(all.concat(), data);
     let part: Vec<bytes::Bytes> =
-        store.open_range(&dek, &key, 70_000, 200_123).await.unwrap().try_collect().await.unwrap();
+        store.open_range(&dek, &key, data.len() as u64, 70_000, 200_123).await.unwrap().try_collect().await.unwrap();
     assert_eq!(part.concat(), &data[70_000..=200_123]);
     assert!(store.version_ids().await.unwrap().contains(&version));
 
@@ -105,13 +105,13 @@ async fn exercise_store(url: &str) {
     let local = Store::local(dir.path().join("copy"), tmp.clone()).unwrap();
     let (files, _) = store.copy_to(&local).await.unwrap();
     assert!(files >= 1);
-    let back: Vec<bytes::Bytes> = local.open(&dek, &key).await.unwrap().try_collect().await.unwrap();
+    let back: Vec<bytes::Bytes> = local.open(&dek, &key, data.len() as u64).await.unwrap().try_collect().await.unwrap();
     assert_eq!(back.concat(), data);
 
     assert_eq!(store.version_file_count(&version).await.unwrap(), 1);
     assert_eq!(store.delete_version(&version).await, 1);
     assert_eq!(store.version_file_count(&version).await.unwrap(), 0);
-    assert!(store.open(&dek, &key).await.is_err());
+    assert!(store.open(&dek, &key, data.len() as u64).await.is_err());
 }
 
 #[tokio::test]
